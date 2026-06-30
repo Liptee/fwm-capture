@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from shared.schemas.recording import RecordingConfig, RecordingStatus
+from tis_camera.binning import SensorBinning
+from tis_camera.scan_settings import ScanCaptureSettings
+from tis_camera.roi import SensorRoi
+
+from .manager import CameraManager
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass
+class _ActiveRecording:
+    recording_id: str
+    config: RecordingConfig
+    output_path: Path
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+    started_at: float = field(default_factory=time.monotonic)
+    started_at_utc: str = field(default_factory=_utc_now)
+    frame_count: int = 0
+    status: str = "recording"
+    file_path: str | None = None
+    metadata_path: str | None = None
+    source_data_type: str | None = None
+    error: str | None = None
+
+
+class RecordingController:
+    def __init__(self, manager: CameraManager, recordings_dir: Path, calibration_dir: Path) -> None:
+        self._manager = manager
+        self._recordings_dir = recordings_dir
+        self._calibration_dir = calibration_dir
+        self._active: _ActiveRecording | None = None
+        self._lock = threading.Lock()
+
+    _BUSY_STATUSES = ("recording", "processing")
+
+    def is_recording(self) -> bool:
+        with self._lock:
+            return self._active is not None and self._active.status in self._BUSY_STATUSES
+
+    def start(self, config: RecordingConfig) -> RecordingStatus:
+        with self._lock:
+            if self._active is not None and self._active.status in self._BUSY_STATUSES:
+                raise RuntimeError("Recording already in progress")
+
+            if not self._manager.is_connected:
+                raise RuntimeError("Camera is not connected")
+
+            recording_id = f"rec_{uuid.uuid4().hex[:12]}"
+            stem = config.output_name or recording_id
+            output_path = self._recordings_dir / f"{stem}.avi"
+            self._recordings_dir.mkdir(parents=True, exist_ok=True)
+
+            active = _ActiveRecording(
+                recording_id=recording_id,
+                config=config,
+                output_path=output_path,
+            )
+            active.thread = threading.Thread(
+                target=self._run_recording,
+                args=(active,),
+                name=f"recording-{recording_id}",
+                daemon=True,
+            )
+            self._active = active
+            active.thread.start()
+
+            return self._to_status(active)
+
+    def stop(self, recording_id: str) -> RecordingStatus:
+        with self._lock:
+            active = self._require_active(recording_id)
+            active.stop_event.set()
+        if active.thread:
+            active.thread.join(timeout=120)
+        with self._lock:
+            return self._to_status(self._require_active(recording_id))
+
+    def get_status(self, recording_id: str) -> RecordingStatus:
+        with self._lock:
+            if self._active is None or self._active.recording_id != recording_id:
+                raise KeyError(recording_id)
+            return self._to_status(self._active)
+
+    def get_active_status(self) -> RecordingStatus | None:
+        with self._lock:
+            if self._active is None:
+                return None
+            return self._to_status(self._active)
+
+    def _require_active(self, recording_id: str) -> _ActiveRecording:
+        if self._active is None or self._active.recording_id != recording_id:
+            raise KeyError(recording_id)
+        return self._active
+
+    def _run_recording(self, active: _ActiveRecording) -> None:
+        config = active.config
+        profile_dir = self._calibration_dir / config.calibration_profile
+
+        roi = None
+        if config.roi is not None:
+            roi = SensorRoi.from_xywh(
+                config.roi.x,
+                config.roi.y,
+                config.roi.width,
+                config.roi.height,
+            )
+
+        settings = ScanCaptureSettings(
+            exposure_us=config.exposure_us,
+            pixel_format=config.pixel_format,
+            binning=SensorBinning.from_factors(
+                config.binning.horizontal,
+                config.binning.vertical,
+            ),
+            gain_db=config.gain_db,
+            roi=roi,
+            max_duration_s=config.max_duration_s,
+            frame_orientation=config.frame_orientation,
+        )
+
+        def on_frame(count: int) -> None:
+            with self._lock:
+                active.frame_count = count
+
+        def on_stage(stage: str) -> None:
+            with self._lock:
+                if active.status == "recording":
+                    active.status = stage
+
+        try:
+            with self._manager._lock:
+                if not self._manager._alive():
+                    raise RuntimeError("Camera is not connected")
+                session = self._manager._session
+                mode = self._manager._resolve_mode_unlocked(config.mode)
+
+            video_result, meta_path = session.record_scan(
+                output_path=active.output_path,
+                settings=settings,
+                mode=mode,
+                calibration_dir=profile_dir,
+                stop_event=active.stop_event,
+                on_frame=on_frame,
+                camera_lock=self._manager._lock,
+                on_stage=on_stage,
+            )
+            with self._lock:
+                active.status = "completed"
+                active.frame_count = max(active.frame_count, video_result.frame_count)
+                active.file_path = str(video_result.path)
+                active.metadata_path = str(meta_path)
+                active.source_data_type = video_result.source_data_type
+        except Exception as exc:
+            with self._lock:
+                active.status = "failed"
+                active.error = str(exc)
+        finally:
+            with self._manager._lock:
+                self._manager._recover_session_unlocked()
+
+    def _to_status(self, active: _ActiveRecording) -> RecordingStatus:
+        elapsed = time.monotonic() - active.started_at
+        duration = elapsed if active.status in {"completed", "failed"} else None
+        return RecordingStatus(
+            recording_id=active.recording_id,
+            status=active.status,
+            elapsed_s=elapsed,
+            frame_count=active.frame_count,
+            duration_s=duration,
+            file_path=active.file_path,
+            metadata_path=active.metadata_path,
+            source_data_type=active.source_data_type,
+            error=active.error,
+            started_at=active.started_at_utc,
+        )

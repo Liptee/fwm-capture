@@ -1,0 +1,17 @@
+{
+  "hyper_device_params": {
+    "pitch": 0.3,
+    "tangent": 0.0,
+    "focus_distance": null,
+    "roi": {
+      "top_left": [0, 0],
+      "bottom_right": [2048, 120]
+    },
+    "flip_wavelengths": false,
+    "frame_orientation": "h",
+    "distortion_coefficients": null,
+    "wavelengths": [],
+    "rotation_angle": null
+  },
+  "build_uav_params": null
+}

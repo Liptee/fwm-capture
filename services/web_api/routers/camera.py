@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+
+
+from fastapi import APIRouter, HTTPException, Request
+
+from pydantic import BaseModel
+
+
+
+from shared.schemas.hsi import Binning, Roi
+from shared.schemas.camera import CameraStatus
+
+
+
+router = APIRouter()
+
+
+
+
+
+class ConnectRequest(BaseModel):
+
+    serial: str | None = None
+
+
+
+
+
+class PropertiesPatch(BaseModel):
+
+    properties: dict[str, float | int | str]
+
+
+
+
+
+class PreviewStartRequest(BaseModel):
+    mode: str | None = None
+    pixel_format: str = "mono8"
+    max_fps: int | None = None
+    exposure_us: float | None = None
+    gain_db: float | None = None
+    binning: Binning | None = None
+    roi: Roi | None = None
+
+
+
+
+
+@router.get("/status", response_model=CameraStatus)
+
+async def camera_status(request: Request) -> CameraStatus:
+
+    service = request.app.state.capture_service
+
+    return await service.get_status()
+
+
+
+
+
+@router.post("/connect", response_model=CameraStatus)
+
+async def camera_connect(request: Request, body: ConnectRequest | None = None) -> CameraStatus:
+
+    service = request.app.state.capture_service
+
+    serial = body.serial if body else None
+
+    try:
+
+        return await service.connect(serial=serial)
+
+    except Exception as exc:
+
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+
+
+
+@router.post("/disconnect")
+
+async def camera_disconnect(request: Request) -> dict:
+
+    service = request.app.state.capture_service
+
+    await service.disconnect()
+
+    return {"connected": False}
+
+
+
+
+
+@router.get("/modes")
+
+async def camera_modes(request: Request):
+
+    service = request.app.state.capture_service
+
+    modes = await service.list_modes()
+
+    return {"modes": [mode.model_dump() for mode in modes]}
+
+
+
+
+
+@router.get("/properties")
+
+async def camera_properties(request: Request):
+
+    service = request.app.state.capture_service
+
+    properties = await service.get_properties()
+
+    return {"properties": [prop.model_dump() for prop in properties]}
+
+
+
+
+
+@router.patch("/properties")
+
+async def camera_patch_properties(request: Request, body: PropertiesPatch):
+
+    service = request.app.state.capture_service
+
+    try:
+
+        properties = await service.set_properties(body.properties)
+
+    except RuntimeError as exc:
+
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {"properties": [prop.model_dump() for prop in properties]}
+
+
+
+
+
+@router.post("/preview/start")
+
+async def preview_start(request: Request, body: PreviewStartRequest | None = None):
+
+    service = request.app.state.capture_service
+
+    body = body or PreviewStartRequest()
+
+    try:
+
+        await service.start_preview(
+            body.mode,
+            body.pixel_format,
+            body.max_fps,
+            body.roi,
+            body.binning,
+            body.exposure_us,
+            body.gain_db,
+        )
+
+    except RuntimeError as exc:
+
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {"preview_active": True}
+
+
+
+
+
+@router.post("/preview/stop")
+
+async def preview_stop(request: Request):
+
+    service = request.app.state.capture_service
+
+    await service.stop_preview()
+
+    return {"preview_active": False}
+

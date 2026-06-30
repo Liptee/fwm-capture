@@ -1,0 +1,5 @@
+{
+  "top_left": [0, 0],
+  "bottom_right": [2048, 120],
+  "description": "Build ROI in captured-frame coords: spectrum fills the tight capture strip (120 bands along Y), spatial X clamps to full frame width"
+}

@@ -1,0 +1,39 @@
+# Runtime data (see docs/DATA_MODELS.md)
+data/recordings/*
+data/hsi/*
+data/exports/*
+data/jobs/*
+!data/**/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Config & secrets
+config/settings.yaml
+.env
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local service runtime
+.run/
+logs/
+
+# PyInstaller launcher build artifacts
+build/restart-exe/
+Scan-Capture-Restart.exe
+
+# Local scratch / capture artifacts at repo root
+result_hsi_metadata.hdr

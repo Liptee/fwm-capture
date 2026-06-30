@@ -1,0 +1,2 @@
+imagingcontrol4; sys_platform == "win32" or sys_platform == "linux"
+PyGObject; sys_platform == "darwin"

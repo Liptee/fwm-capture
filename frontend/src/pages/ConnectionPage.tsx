@@ -1,0 +1,109 @@
+import {
+  Alert,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Chip,
+  CircularProgress,
+  Stack,
+  TextField,
+  Typography,
+} from '@mui/material'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { api } from '../api/client'
+
+export function ConnectionPage() {
+  const queryClient = useQueryClient()
+  const [serial, setSerial] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const { data: status, isLoading } = useQuery({
+    queryKey: ['camera-status'],
+    queryFn: api.getCameraStatus,
+    refetchInterval: 2000,
+  })
+
+  const connect = useMutation({
+    mutationFn: () => api.connectCamera(serial.trim() || undefined),
+    onSuccess: () => {
+      setError(null)
+      queryClient.invalidateQueries({ queryKey: ['camera-status'] })
+    },
+    onError: (err: Error) => setError(err.message),
+  })
+
+  const disconnect = useMutation({
+    mutationFn: api.disconnectCamera,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['camera-status'] }),
+    onError: (err: Error) => setError(err.message),
+  })
+
+  if (isLoading && !status) {
+    return <CircularProgress />
+  }
+
+  const connected = status?.connected ?? false
+
+  return (
+    <Stack spacing={3}>
+      <Typography variant="h5">Подключение камеры</Typography>
+
+      {error && <Alert severity="error">{error}</Alert>}
+
+      <Card>
+        <CardContent>
+          <Stack direction="row" spacing={2} sx={{ mb: 2, alignItems: 'center' }}>
+            <Typography variant="subtitle1">Статус</Typography>
+            <Chip
+              label={connected ? 'Подключена' : 'Не подключена'}
+              color={connected ? 'success' : 'default'}
+            />
+          </Stack>
+
+          {connected && status && (
+            <Box sx={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 1, mb: 2 }}>
+              <Typography color="text.secondary">Модель</Typography>
+              <Typography>{status.model}</Typography>
+              <Typography color="text.secondary">Serial</Typography>
+              <Typography>{status.serial}</Typography>
+              <Typography color="text.secondary">Производитель</Typography>
+              <Typography>{status.vendor}</Typography>
+              <Typography color="text.secondary">Интерфейс</Typography>
+              <Typography>{status.usb_speed}</Typography>
+            </Box>
+          )}
+
+          {!connected && (
+            <TextField
+              label="Serial (опционально)"
+              value={serial}
+              onChange={(e) => setSerial(e.target.value)}
+              placeholder="02524135"
+              fullWidth
+              sx={{ mb: 2 }}
+            />
+          )}
+
+          <Stack direction="row" spacing={2}>
+            <Button
+              variant="contained"
+              onClick={() => connect.mutate()}
+              disabled={connected || connect.isPending}
+            >
+              Подключить
+            </Button>
+            <Button
+              variant="outlined"
+              onClick={() => disconnect.mutate()}
+              disabled={!connected || disconnect.isPending}
+            >
+              Отключить
+            </Button>
+          </Stack>
+        </CardContent>
+      </Card>
+    </Stack>
+  )
+}
