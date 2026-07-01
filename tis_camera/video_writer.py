@@ -8,6 +8,8 @@ from typing import Literal
 
 import numpy as np
 
+from .scan_settings import is_mono16_pixel_format
+
 try:
     import cv2
 except ImportError:  # pragma: no cover
@@ -494,7 +496,81 @@ class Mono16VideoWriter:
             fps=self.fps,
             bits_per_pixel=16,
             codec_fourcc=self._codec_fourcc,
+            pixel_layout="packed_mono16_bgr" if source_type == "video" else "mono16_png",
         )
+
+
+def create_scan_video_writer(
+    output_path: Path,
+    width: int,
+    height: int,
+    fps: float,
+    *,
+    pixel_format: str,
+) -> Gray8VideoWriter | Mono16VideoWriter:
+    if is_mono16_pixel_format(pixel_format):
+        return Mono16VideoWriter(output_path, width, height, fps)
+    return Gray8VideoWriter(output_path, width, height, fps, source_bits=8)
+
+
+def extract_mono16_video_to_png_frames(
+    video_path: Path,
+    output_dir: Path | None = None,
+) -> Path:
+    if cv2 is None:
+        raise RuntimeError("opencv-python is required for frame extraction")
+
+    video_path = Path(video_path).expanduser().resolve()
+    if output_dir is None:
+        output_dir = video_path.parent / f"{video_path.stem}_frames"
+    output_dir = Path(output_dir).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video for frame extraction: {video_path}")
+
+    frame_index = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            mono = video_frame_to_mono(frame)
+            if mono.dtype != np.uint16:
+                mono = mono.astype(np.uint16)
+            cv2.imwrite(str(output_dir / f"{frame_index + 1:06d}.png"), mono)
+            frame_index += 1
+    finally:
+        cap.release()
+
+    if frame_index == 0:
+        raise RuntimeError(f"No frames extracted from {video_path}")
+    return output_dir
+
+
+def finalize_mono16_capture_result(
+    video_result: VideoCaptureResult,
+    *,
+    avi_path: Path,
+) -> VideoCaptureResult:
+    """Extract uint16 PNG frames from a Mono16 AVI for fw-monitor image builds."""
+    if video_result.source_data_type == "images":
+        return video_result
+
+    frames_dir = Path(avi_path).parent / f"{Path(avi_path).stem}_frames"
+    extract_mono16_video_to_png_frames(video_result.path, frames_dir)
+    return VideoCaptureResult(
+        path=frames_dir,
+        source_data_type="images",
+        frame_count=video_result.frame_count,
+        width=video_result.width,
+        height=video_result.height,
+        fps=video_result.fps,
+        bits_per_pixel=16,
+        codec_fourcc=video_result.codec_fourcc,
+        pixel_layout="mono16_png",
+    )
 
 
 class Gray8VideoWriter:

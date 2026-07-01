@@ -9,11 +9,9 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Callable, Sequence
 
-from .build_metadata import (
-    CaptureBuildMetadata,
-    build_metadata_path_for_video,
-    resolve_hsi_build_metadata,
-)
+from .scan_output import finalize_scan_capture_output
+from .scan_settings import ScanCaptureSettings
+from .video_writer import VideoCaptureResult, create_scan_video_writer
 from .common import (
     BackendNotAvailableError,
     ConnectedDeviceInfo,
@@ -27,8 +25,6 @@ from .modes import CaptureMode, static_preset_modes
 from .raw_writer import RawCaptureMetadata, utc_now_iso, write_raw_capture
 from .binning import SensorBinning
 from .roi import SensorRoi
-from .scan_settings import ScanCaptureSettings
-from .video_writer import Gray8VideoWriter, VideoCaptureResult
 
 SUPPORTED_PLATFORMS = ("win32", "linux", "linux2")
 BACKEND_REVISION = "2025-06-23-raw-path"
@@ -492,13 +488,12 @@ def _run_scan_capture(
     applied_roi = with_camera_lock(configure_stream)
     snap_timeout_ms = _snap_timeout_ms(active_mode.fps, settings.exposure_us)
 
-    source_bits = 16 if settings.pixel_format.strip().lower() in {"mono16", "16"} else 8
-    writer = Gray8VideoWriter(
+    writer = create_scan_video_writer(
         Path(output_path),
         width=applied_roi.width,
         height=applied_roi.height,
         fps=active_mode.fps,
-        source_bits=source_bits,
+        pixel_format=settings.pixel_format,
     )
 
     started_at = time.monotonic()
@@ -576,28 +571,12 @@ def _run_scan_capture(
     if on_stage:
         on_stage("processing")
     video_result = writer.close()
-
-    build_meta = resolve_hsi_build_metadata(calibration_dir)
-    meta_path = build_metadata_path_for_video(video_result.path)
-    build_meta.write_json(
-        meta_path,
-        capture_settings={
-            "exposure_us": settings.exposure_us,
-            "pixel_format": settings.pixel_format,
-            "gain_db": settings.gain_db,
-            "binning": {
-                "horizontal": settings.binning.horizontal,
-                "vertical": settings.binning.vertical,
-            },
-            "mode": active_mode.as_string(),
-            "video_width": video_result.width,
-            "video_height": video_result.height,
-            "frame_count": video_result.frame_count,
-            "fps": video_result.fps,
-            "codec_fourcc": video_result.codec_fourcc,
-            "bits_per_pixel": video_result.bits_per_pixel,
-            "pixel_layout": video_result.pixel_layout,
-        },
+    video_result, meta_path = finalize_scan_capture_output(
+        video_result,
+        avi_path=Path(output_path),
+        settings=settings,
+        active_mode=active_mode,
+        calibration_dir=calibration_dir,
     )
 
     return video_result, meta_path

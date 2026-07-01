@@ -66,3 +66,9 @@ def test_capture_build_metadata_roundtrip(tmp_path: Path):
 
 def test_build_metadata_path_for_video():
     assert build_metadata_path_for_video(Path("data/scan.avi")).name == "scan_build_params.json"
+
+
+def test_build_metadata_path_for_frames_dir():
+    from tis_camera.build_metadata import build_metadata_path_for_source
+
+    assert build_metadata_path_for_source(Path("data/scan_frames")).name == "scan_build_params.json"

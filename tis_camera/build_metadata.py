@@ -161,6 +161,23 @@ def resolve_hsi_build_metadata(
     )
 
 
+def build_metadata_path_for_source(
+    source_path: Path,
+    *,
+    recording_stem: str | None = None,
+) -> Path:
+    source_path = Path(source_path)
+    parent = source_path.parent
+    if recording_stem:
+        stem = recording_stem
+    elif source_path.name.endswith("_frames"):
+        stem = source_path.name.removesuffix("_frames")
+    elif source_path.suffix.lower() in {".avi", ".mp4"}:
+        stem = source_path.stem
+    else:
+        stem = source_path.stem
+    return parent / f"{stem}_build_params.json"
+
+
 def build_metadata_path_for_video(video_path: Path) -> Path:
-    video_path = Path(video_path)
-    return video_path.with_name(f"{video_path.stem}_build_params.json")
+    return build_metadata_path_for_source(video_path)

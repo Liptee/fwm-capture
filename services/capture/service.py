@@ -129,7 +129,14 @@ class CaptureService:
         items = []
         recordings_dir = self._recording._recordings_dir
         if recordings_dir.is_dir():
+            frame_dirs = {
+                path.name.removesuffix("_frames")
+                for path in recordings_dir.glob("*_frames")
+                if path.is_dir() and any(path.glob("*.png"))
+            }
             for path in sorted(recordings_dir.glob("*.avi")):
+                if path.stem in frame_dirs:
+                    continue
                 meta = path.with_name(f"{path.stem}_build_params.json")
                 items.append(
                     {

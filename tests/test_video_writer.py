@@ -5,6 +5,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from tis_camera.video_writer import (
     Mono16VideoWriter,
@@ -57,3 +58,29 @@ def test_legacy_mjpeg_stays_8bit_gray():
     assert mono.shape == (4, 4)
     assert mono.dtype == np.uint8
     assert int(mono[0, 0]) == 26
+
+
+def test_extract_mono16_video_to_png_frames():
+    width, height = 64, 32
+    original = (np.arange(width, dtype=np.uint16) * 257 + 42).reshape(1, -1).repeat(height, axis=0)
+    with tempfile.TemporaryDirectory() as tmp:
+        avi_path = Path(tmp) / "capture.avi"
+        writer = Mono16VideoWriter(avi_path, width, height, 25.0)
+        writer.write_frame_array(original)
+        video_result = writer.close()
+        if video_result.source_data_type != "video":
+            pytest.skip("Mono16 AVI writer unavailable in this environment")
+
+        from tis_camera.video_writer import extract_mono16_video_to_png_frames, finalize_mono16_capture_result
+
+        frames_dir = extract_mono16_video_to_png_frames(video_result.path)
+        pngs = sorted(frames_dir.glob("*.png"))
+        assert len(pngs) == 1
+        restored = cv2.imread(str(pngs[0]), cv2.IMREAD_UNCHANGED)
+        assert restored.dtype == np.uint16
+        assert np.array_equal(restored, original)
+
+        finalized = finalize_mono16_capture_result(video_result, avi_path=avi_path)
+        assert finalized.source_data_type == "images"
+        assert finalized.path == frames_dir
+        assert finalized.pixel_layout == "mono16_png"

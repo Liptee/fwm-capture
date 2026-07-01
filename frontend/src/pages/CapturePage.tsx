@@ -17,7 +17,7 @@ import {
 } from '@mui/material'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
-import { BINNING_OPTIONS, DEFAULT_CAPTURE_MODE, DEFAULT_ROI, RECORDING_FPS_MODES } from '../constants/capture'
+import { BINNING_OPTIONS, DEFAULT_CAPTURE_MODE, DEFAULT_PIXEL_FORMAT, DEFAULT_ROI, PIXEL_FORMAT_OPTIONS, RECORDING_FPS_MODES } from '../constants/capture'
 import { useDebouncedValue } from '../hooks/useDebouncedValue'
 import { usePreviewStream } from '../hooks/usePreviewStream'
 import { api } from '../api/client'
@@ -28,7 +28,7 @@ export function CapturePage() {
   const [mode, setMode] = useState<(typeof RECORDING_FPS_MODES)[number]['id']>(DEFAULT_CAPTURE_MODE)
   const [exposure, setExposure] = useState(15000)
   const [gain, setGain] = useState(20)
-  const [pixelFormat] = useState('mono8')
+  const [pixelFormat, setPixelFormat] = useState<(typeof PIXEL_FORMAT_OPTIONS)[number]['id']>(DEFAULT_PIXEL_FORMAT)
   const [outputName, setOutputName] = useState('scan_001')
   const [unlimited, setUnlimited] = useState(false)
   const [maxDuration, setMaxDuration] = useState(20)
@@ -153,6 +153,22 @@ export function CapturePage() {
                 />
 
                 <FormControl fullWidth>
+                  <InputLabel>Глубина цвета</InputLabel>
+                  <Select
+                    value={pixelFormat}
+                    label="Глубина цвета"
+                    onChange={(e) => setPixelFormat(e.target.value as (typeof PIXEL_FORMAT_OPTIONS)[number]['id'])}
+                    disabled={isBusy}
+                  >
+                    {PIXEL_FORMAT_OPTIONS.map((option) => (
+                      <MenuItem key={option.id} value={option.id}>
+                        {option.label}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+
+                <FormControl fullWidth>
                   <InputLabel>Частота кадров</InputLabel>
                   <Select
                     value={mode}
@@ -262,7 +278,7 @@ export function CapturePage() {
                 {isBusy ? (
                   <Box sx={{ minHeight: 200, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <Typography color="grey.500">
-                      {isProcessing ? 'Обработка записи (конвертация в AVI)…' : 'Превью остановлено во время записи'}
+                      {isProcessing ? 'Обработка записи (извлечение PNG / конвертация)…' : 'Превью остановлено во время записи'}
                     </Typography>
                   </Box>
                 ) : (

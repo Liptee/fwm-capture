@@ -7,6 +7,13 @@ export const RECORDING_FPS_MODES = [
 
 export const CAPTURE_MODES = RECORDING_FPS_MODES
 
+export const PIXEL_FORMAT_OPTIONS = [
+  { id: 'mono8', label: '8-bit (MJPEG AVI)' },
+  { id: 'mono16', label: '16-bit (AVI → PNG для сборки ГСИ)' },
+] as const
+
+export const DEFAULT_PIXEL_FORMAT = 'mono8' as const
+
 export function fpsFromMode(mode: string): number {
   const match = mode.match(/@(\d+(?:\.\d+)?)$/)
   return match ? Number(match[1]) : 60
