@@ -21,7 +21,7 @@ class BuildParams(BaseModel):
     source_path: str
     metadata_path: str | None = Field(
         None,
-        description="Path to fw-monitor build_params JSON; auto-detected from source stem if omitted",
+        description="Path to build_params JSON (hs.load_build_metadata); auto-detected from source stem if omitted",
     )
     data_source: str | None = Field(
         None,

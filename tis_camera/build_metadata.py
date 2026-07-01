@@ -14,7 +14,7 @@ FrameOrientation = Literal["h", "v"]
 
 @dataclass(frozen=True)
 class CaptureBuildMetadata:
-    """Parameters for fw-monitor HSBuilder (load_build_metadata format)."""
+    """Parameters for HSBuilder (hs.load_build_metadata format)."""
 
     roi: SensorRoi | None
     wavelengths_nm: list[float]

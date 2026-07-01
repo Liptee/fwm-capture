@@ -16,7 +16,7 @@ capture:
   jpeg_quality: 80
 
 hsi:
-  backend: fw-monitor
+  backend: fw_monitor_hs
   default_calibration_profile: default
   worker_processes: 1
 

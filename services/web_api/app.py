@@ -38,10 +38,13 @@ async def lifespan(app: FastAPI):
         recordings_dir=RECORDINGS_DIR,
         calibration_dir=CALIBRATION_DIR,
     )
+    hsi_backend = os.environ.get("HSI_BACKEND", "fw_monitor_hs")
+    if hsi_backend == "fw-monitor":
+        hsi_backend = "fw_monitor_hs"
     app.state.hsi_service = HsiBuildService(
         hsi_dir=HSI_DIR,
         jobs_dir=JOBS_DIR,
-        backend=os.environ.get("HSI_BACKEND", "fw-monitor"),
+        backend=hsi_backend,
     )
     app.state.calibration_dir = CALIBRATION_DIR
     app.state.default_calibration_profile = DEFAULT_CALIBRATION_PROFILE

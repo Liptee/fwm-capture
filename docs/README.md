@@ -25,7 +25,7 @@
 | Camera `tis_camera/` | IC4 (Windows/Linux) + Aravis (macOS) |
 | Web API + React UI | Implemented |
 | Capture (preview, recording) | Implemented |
-| HSI build (`fw-monitor`) | Implemented |
+| HSI build (`fw_monitor_hs`) | Implemented |
 
 ## Quick start
 

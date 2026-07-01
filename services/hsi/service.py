@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -9,18 +8,9 @@ from pathlib import Path
 from threading import Lock, Thread
 from typing import Callable
 
-from shared.paths import FW_MONITOR_DIR
+from services.hsi.fw_monitor_hs import HsiLibraryNotAvailableError, require_hs_library
 from shared.schemas.hsi import BuildJobStatus, BuildParams, HsiInfo
-
-
-class HsiLibraryNotAvailableError(RuntimeError):
-    pass
-
-
-def ensure_fw_monitor_on_path() -> None:
-    root = str(FW_MONITOR_DIR.resolve())
-    if root not in sys.path:
-        sys.path.insert(0, root)
+from tis_camera.build_metadata import build_metadata_path_for_source
 
 
 def _override_build_roi_y(build_params, y_start: int | None, y_end: int | None) -> None:
@@ -113,7 +103,7 @@ def _detect_source_data_type(source_path: Path) -> str:
 def _resolve_build_metadata(source_path: Path, explicit: Path | None) -> Path:
     if explicit and explicit.is_file():
         return explicit
-    candidate = source_path.with_name(f"{source_path.stem}_build_params.json")
+    candidate = build_metadata_path_for_source(source_path)
     if candidate.is_file():
         return candidate
     raise FileNotFoundError(
@@ -220,29 +210,33 @@ def _save_hsi_cube(hsi, output_path: Path, output_format: str) -> HsiInfo:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if output_format == "envi":
-        from hs import save_hsi_to_envi
+        from hs import save_hsi
 
         base = output_path.with_suffix("") if output_path.suffix else output_path
-        save_hsi_to_envi(hsi, str(base))
+        dat_path = base.with_suffix(".dat")
+        if hsi.wavelengths:
+            hsi.metadata = dict(hsi.metadata or {})
+            hsi.metadata["wavelengths"] = list(hsi.wavelengths)
+        save_hsi(str(dat_path), hsi, metadata_ext="hdr")
 
-        data_path = Path(str(base))
-        hdr_path = Path(str(base) + ".hdr")
+        hdr_path = Path(f"{dat_path.with_suffix('')}_metadata.hdr")
         if not hdr_path.is_file():
             raise RuntimeError(f"ENVI header was not created: {hdr_path}")
-
-        if data_path.exists() and data_path.suffix == "":
-            dat_path = data_path.with_suffix(".dat")
-            data_path.rename(dat_path)
-            data_path = dat_path
-            _patch_envi_hdr_data_file(hdr_path, data_path.name)
 
         if hsi.wavelengths:
             _augment_envi_hdr_wavelengths(hdr_path, list(hsi.wavelengths))
 
+        _patch_envi_hdr_data_file(hdr_path, dat_path.name)
+        # Keep legacy {stem}.hdr name for viewer/tools that expect it.
+        legacy_hdr = base.with_suffix(".hdr")
+        if legacy_hdr != hdr_path:
+            legacy_hdr.write_text(hdr_path.read_text(encoding="utf-8"), encoding="utf-8")
+            hdr_path = legacy_hdr
+
         return _hsi_info_from_cube(
             hsi,
             hsi_id=base.name,
-            hsi_path=data_path,
+            hsi_path=dat_path,
             output_format="envi",
             hdr_path=hdr_path,
         )
@@ -277,13 +271,13 @@ class HSIBuilderAdapter:
         output_path: Path,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> HsiInfo:
-        ensure_fw_monitor_on_path()
+        require_hs_library()
         try:
             from hs.build_hsi.builder_params import load_build_metadata
         except ImportError as exc:
             raise HsiLibraryNotAvailableError(
-                "fw-monitor is not available. Install dependencies: "
-                "pip install -r fw-monitor/requirements.txt "
+                "fw_monitor_hs is not available. Install the wheel with Python 3.10: "
+                "pip install fw_monitor_hs-0.0.6-cp310-cp310-macosx_11_0_arm64.whl "
                 f"(import error: {exc})"
             ) from exc
 
@@ -385,12 +379,12 @@ class _BuildJob:
 class HsiBuildService:
     hsi_dir: Path
     jobs_dir: Path
-    backend: str = "fw-monitor"
+    backend: str = "fw_monitor_hs"
     _jobs: dict[str, _BuildJob] = field(default_factory=dict)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
     def _adapter(self) -> HSIBuilderAdapter:
-        if self.backend == "mock":
+        if self.backend in {"mock"}:
             return MockHSIBuilderAdapter()
         return HSIBuilderAdapter()
 

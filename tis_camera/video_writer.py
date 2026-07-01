@@ -554,7 +554,7 @@ def finalize_mono16_capture_result(
     *,
     avi_path: Path,
 ) -> VideoCaptureResult:
-    """Extract uint16 PNG frames from a Mono16 AVI for fw-monitor image builds."""
+    """Extract uint16 PNG frames from a Mono16 AVI for HSBuilder image builds."""
     if video_result.source_data_type == "images":
         return video_result
 

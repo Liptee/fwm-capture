@@ -38,7 +38,7 @@ fi
 
 if [[ ! -d .venv ]]; then
   echo "Virtual environment not found. Create it:" >&2
-  echo "  python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt -r requirements-dev.txt" >&2
+  echo "  python3.10 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt -r requirements-dev.txt" >&2
   exit 1
 fi
 

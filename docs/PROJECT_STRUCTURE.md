@@ -69,7 +69,7 @@ Baumer_App/
 │   ├── modes.py
 │   └── raw_writer.py
 │
-├── fw-monitor/                    # ✅ HSI-библиотека (урезанный subset)
+├── fw_monitor_hs-*.whl           # HSI library wheel (Python 3.10)
 │   └── hs/                        # HSBuilder, HSImage, ComplexedData, viewer
 │
 ├── config/

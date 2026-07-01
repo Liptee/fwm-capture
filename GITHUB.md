@@ -44,7 +44,7 @@ Already configured in `.gitignore`:
 ```bash
 git clone https://github.com/<user>/<repo>.git
 cd CSBS
-python3 -m venv .venv && source .venv/bin/activate
+python3.10 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
 cp config/settings.example.yaml config/settings.yaml
 

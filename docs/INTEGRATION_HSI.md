@@ -1,192 +1,65 @@
-# Интеграция с fw-monitor / HSBuilder
+# Интеграция с fw_monitor_hs / HSBuilder
 
-## 1. Расположение библиотеки
+| Компонент | Пакет |
+|-----------|--------|
+| Библиотека | `fw_monitor_hs` wheel → Python-пакет `hs` |
+| Сборщик | `hs.HSBuilder` (`from hs import hsbuilder`) |
+| Параметры | `hs.load_build_metadata()` / `hs.save_build_metadata()` |
+| Куб HSI | `hs.HSImage` (`from hs import load_hsi, save_hsi`) |
+| Цветосинтез | `hs.core.hs_image.hsi2rgb()` |
 
-| Компонент | Путь |
-|---|---|
-| Библиотека | `fw-monitor/` |
-| Сборщик | `fw-monitor/hs/build_hsi/hsi_builder.py` → `HSBuilder` |
-| Параметры | `fw-monitor/hs/build_hsi/builder_params.py` → `BuildParams` |
-| Куб HSI | `fw-monitor/hs/core/hs_image.py` → `HSImage` |
-| ComplexData | `fw-monitor/hs/data_complex/complexed_data.py` → `ComplexedData` |
-| Цветосинтез | `fw-monitor/hs/viewer/color_synthesis.py` → `hsi_to_rgb` |
+## Установка
 
-Сохранённый scope: [fw-monitor/SCOPE.md](../fw-monitor/SCOPE.md).
+Требуется **Python 3.10**. Wheel в корне репозитория (платформо-специфичный):
 
 ```bash
-pip install -r fw-monitor/requirements.txt
-export PYTHONPATH="${PYTHONPATH}:$(pwd)/fw-monitor"
+python3.10 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
 ```
 
----
+`requirements-dev.txt` устанавливает локальный wheel `fw_monitor_hs-0.0.6-cp310-cp310-macosx_11_0_arm64.whl`.
 
-## 2. Архитектурный принцип
+macOS (GDAL для GeoTIFF/ENVI):
 
-```
-┌──────────────────┐     ┌─────────────────────┐     ┌──────────────┐
-│  HSI Build       │     │  HSIBuilderAdapter  │     │  build_csi   │
-│  Service         │────▶│  (наш код, ~100 LOC)│────▶│  HSIBuilder  │
-│  worker.py       │     │  adapter.py         │     │  buildHSI()  │
-└──────────────────┘     └─────────────────────┘     └──────────────┘
+```bash
+brew install gdal
+pip install "GDAL==$(gdal-config --version)"
 ```
 
-**Запрещено:** копировать алгоритмы реконструкции, декодирования, калибровки из `build_csi`.
-
-**Разрешено:** обёртка, валидация входов, прогресс-колбэк, пути файлов, сериализация job status.
-
----
-
-## 3. Фактический API
-
-### 3.1. Инициализация
+## Сборка HSI из AVI (как в builder_demo.ipynb)
 
 ```python
-from hs import HSBuilder, load_build_metadata
+from hs import hsbuilder, load_build_metadata
 
-build_params = load_build_metadata("data/calibration/default/build_params.json")
+build_params = load_build_metadata("data/recordings/scan_001_build_params.json")
 
-builder = HSBuilder(
-    path_to_hs_source="data/recordings/scan.avi",  # или каталог PNG/JPEG
-    source_data_type="video",                       # "images" | "video"
-    path_to_gps=None,                               # опционально, v2 UAV
+builder = hsbuilder(
+    path_to_hs_source="data/recordings/scan_001.avi",
+    source_data_type="video",
     build_params=build_params,
-    dark_current=None,
+)
+builder.build_hsi()
+hsi = builder.get_hsi()
+hsi.save("data/hsi/result.tiff")
+```
+
+Для 16-bit записей с PNG-последовательностью:
+
+```python
+builder = hsbuilder(
+    path_to_hs_source="data/recordings/scan_001_frames",
+    source_data_type="images",
+    build_params=build_params,
 )
 ```
 
-### 3.2. Сборка
+## Веб-сервис
 
-```python
-builder.build_hsi()           # опционально: build_uav_type="knn"|"triangle"
-hsi = builder.get_hsi()
-```
+`services/hsi/service.py` — адаптер `HSIBuilderAdapter` вызывает `HSBuilder` и сохраняет TIFF/ENVI.
 
-Прогресс: внутри `HSBuilder` используется `tqdm` на этапе preprocessing.  
-Для WebSocket — обернуть цикл в адаптере или патчить callback в `services/hsi/worker.py`.
+`HSI_BACKEND=mock` — заглушка без установленной библиотеки.
 
-### 3.3. Сохранение / экспорт
+## Метаданные записи
 
-```python
-from hs import save_hsi, save_hsi_to_geotiff, save_hsi_to_envi
-
-hsi.save("data/hsi/result.tiff")                    # + *_metadata.json
-save_hsi_to_geotiff(hsi, "data/exports/result.tif")
-save_hsi_to_envi(hsi, "data/exports/result")      # ENVI .hdr + .dat
-
-# Форматы save_hsi: .mat, .npy, .tiff
-# Чтение: load_hsi(path, path_to_metadata=..., key=...)
-# ENVI/SPECIM: load_hsi(.dat, path_to_hdr=.hdr)
-```
-
-### 3.4. Калибровка
-
-```python
-from hs.build_hsi.postprocessing import calibrate_hsi
-
-hsi_calibrated = calibrate_hsi(hsi, white_point, "data/calibration/coefficients.json")
-```
-
-`BuildParams.hyper_device_params` содержит `roi`, `wavelengths`, `frame_orientation`, `rotation_angle`.
-
-### 3.5. Цветосинтез
-
-```python
-from hs import hsi_to_rgb
-
-rgb = hsi_to_rgb(hsi, awb="simplified")  # или "grey-world", "grey-edge"
-```
-
----
-
-## 4. Адаптер (наша реализация)
-
-`services/hsi/adapter.py`:
-
-```python
-class HSIBuilderAdapter:
-    def __init__(self, calibration_dir: Path):
-        self._calibration_dir = calibration_dir
-        self._builder: HSIBuilder | None = None
-
-    def _ensure_builder(self, profile: str) -> HSIBuilder:
-        if self._builder is None:
-            profile_path = self._calibration_dir / profile
-            config = load_profile(profile_path)
-            self._builder = HSIBuilder(
-                calibration_path=str(profile_path),
-                config=config.hsi_builder_config,
-            )
-        return self._builder
-
-    def build(self, params: BuildParams, on_progress: ProgressCallback) -> HsiResult:
-        try:
-            from hs import HSBuilder
-        except ImportError as exc:
-            raise HsiLibraryNotAvailableError(
-                "fw-monitor not on PYTHONPATH. See docs/INTEGRATION_HSI.md"
-            ) from exc
-
-        builder = HSBuilder(
-            path_to_hs_source=str(params.source_path),
-            source_data_type=params.data_source,
-            build_params=self._load_build_params(params),
-        )
-        builder.build_hsi()
-        hsi = builder.get_hsi()
-```
-
----
-
-## 5. Маппинг UI → buildHSI
-
-| Поле UI (BuildPage) | Параметр buildHSI |
-|---|---|
-| Исходный файл | `source_path` |
-| Build mode | `build_mode` |
-| Data source | `data_source` |
-| Reconstruction | `reconstruction_params` |
-| ROI x,y,w,h | `roi` |
-| Wavelengths | `wavelengths_nm` или из калибровки |
-| Calibration profile | `calibration_coefficients` + init config |
-
----
-
-## 6. Mock-режим (до подключения build_csi)
-
-Для разработки UI и API без библиотеки:
-
-```python
-class MockHSIBuilderAdapter(HSIBuilderAdapter):
-    def build(self, params, on_progress):
-        for i in range(101):
-            on_progress(BuildProgress("mock", i / 100, f"step {i}"))
-            time.sleep(0.05)
-        return HsiResult.mock(params.output_path)
-```
-
-Переключение: `HSI_BACKEND=mock` в `.env`.
-
----
-
-## 7. Чеклист интеграции
-
-- [ ] Получить URL Dev-ветки и документацию
-- [ ] Добавить submodule / pip dependency
-- [ ] Зафиксировать фактические сигнатуры в этом документе
-- [ ] Положить файлы калибровки в `data/calibration/default/`
-- [ ] Проверить совместимость формата записи (TIS RAW) с `data_source`
-- [ ] Реализовать `HSIBuilderAdapter` без mock
-- [ ] Подключить экспорт всех форматов через библиотеку
-- [ ] E2E тест: запись → build → viewer
-
----
-
-## 8. Конвертация TIS RAW → вход buildHSI
-
-Если `HSIBuilder` не принимает TIS RAW напрямую, добавить тонкий конвертер в `services/hsi/converters/raw_to_lines.py`:
-
-- Читает `.raw` + `.raw.json`
-- Формирует входной формат библиотеки (ENVI stack, TIFF sequence, etc.)
-- **Не** выполняет спектральную реконструкцию — только упаковка данных
-
-Формат конвертации — по требованию Dev-документации.
+`{stem}_build_params.json` — формат `load_build_metadata()`, создаётся при записи скана (`tis_camera/build_metadata.py`).

@@ -20,7 +20,7 @@ from tis_camera.roi import SensorRoi
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Scanning hyperspectral capture: Mono16 video + fw-monitor build_params.json "
+            "Scanning hyperspectral capture: Mono16 video + build_params.json "
             f"from {DMM_37UX252_ML.model}."
         )
     )

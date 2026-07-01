@@ -168,7 +168,7 @@ export function ViewerPage() {
               {viewTab === 1 && (
                 <Stack spacing={2}>
                   <Button variant="contained" onClick={() => renderRgb('simplified')}>
-                    Упрощённый RGB (fw-monitor)
+                    Упрощённый RGB (fw_monitor_hs)
                   </Button>
 
                   <Typography variant="subtitle2">RGB по индексам каналов</Typography>

@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from services.hsi.service import ensure_fw_monitor_on_path
 from shared.paths import HSI_DIR
 from shared.schemas.hsi import HsiInfo, RgbSynthesisRequest
 
@@ -33,7 +32,9 @@ def resolve_hsi_path(hsi_id: str, hsi_dir: Path | None = None) -> Path:
 
 
 def load_hsi_cube(path: Path):
-    ensure_fw_monitor_on_path()
+    from services.hsi.fw_monitor_hs import require_hs_library
+
+    require_hs_library()
     from hs import load_hsi
 
     mtime = path.stat().st_mtime
@@ -124,16 +125,10 @@ def synthesize_rgb_png(hsi, request: RgbSynthesisRequest) -> bytes:
         raise ValueError("HSI has no data")
 
     if request.mode == "simplified":
-        from hs.viewer.color_synthesis import hsi_to_rgb
+        from hs.core.hs_image import hsi2rgb
 
-        if hsi.data.dtype == np.uint16:
-            dtype = np.uint16
-        elif hsi.data.dtype == np.uint8:
-            dtype = np.uint8
-        else:
-            dtype = np.float32
-        rgb = hsi_to_rgb(hsi, awb="simplified", dtype=dtype)
-        rgb8 = (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+        rgb_uint8 = hsi2rgb(hsi)
+        rgb8 = rgb_uint8
     else:
         bands = hsi.data.shape[2]
         for name, idx in ("r", request.r_band), ("g", request.g_band), ("b", request.b_band):
