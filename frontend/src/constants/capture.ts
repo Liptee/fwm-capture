@@ -1,9 +1,11 @@
-export const FIXED_CAPTURE_MODE = '2048x1536@60'
+export const DEFAULT_CAPTURE_MODE = '2048x1536@60'
 
-export const CAPTURE_MODES = [
-  { id: '2048x1536@60', label: '2048×1536 @ 60 fps' },
-  { id: '2048x1024@60', label: '2048×1024 @ 60 fps' },
+export const RECORDING_FPS_MODES = [
+  { id: '2048x1536@60', label: '60 fps' },
+  { id: '2048x1536@120', label: '120 fps' },
 ] as const
+
+export const CAPTURE_MODES = RECORDING_FPS_MODES
 
 export function fpsFromMode(mode: string): number {
   const match = mode.match(/@(\d+(?:\.\d+)?)$/)

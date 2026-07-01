@@ -17,7 +17,7 @@ import {
 } from '@mui/material'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
-import { BINNING_OPTIONS, DEFAULT_ROI, FIXED_CAPTURE_MODE } from '../constants/capture'
+import { BINNING_OPTIONS, DEFAULT_CAPTURE_MODE, DEFAULT_ROI, RECORDING_FPS_MODES } from '../constants/capture'
 import { useDebouncedValue } from '../hooks/useDebouncedValue'
 import { usePreviewStream } from '../hooks/usePreviewStream'
 import { api } from '../api/client'
@@ -25,7 +25,7 @@ import type { Binning, RecordingStatus, Roi } from '../types/api'
 
 export function CapturePage() {
   const queryClient = useQueryClient()
-  const mode = FIXED_CAPTURE_MODE
+  const [mode, setMode] = useState<(typeof RECORDING_FPS_MODES)[number]['id']>(DEFAULT_CAPTURE_MODE)
   const [exposure, setExposure] = useState(15000)
   const [gain, setGain] = useState(20)
   const [pixelFormat] = useState('mono8')
@@ -151,6 +151,23 @@ export function CapturePage() {
                   onChange={(e) => setGain(Number(e.target.value))}
                   disabled={isBusy}
                 />
+
+                <FormControl fullWidth>
+                  <InputLabel>Частота кадров</InputLabel>
+                  <Select
+                    value={mode}
+                    label="Частота кадров"
+                    onChange={(e) => setMode(e.target.value as (typeof RECORDING_FPS_MODES)[number]['id'])}
+                    disabled={isBusy}
+                  >
+                    {RECORDING_FPS_MODES.map((option) => (
+                      <MenuItem key={option.id} value={option.id}>
+                        2048×1536 @ {option.label}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+
                 <TextField
                   label="Имя файла"
                   value={outputName}
