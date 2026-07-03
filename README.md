@@ -6,7 +6,7 @@ Web application for **line-scan hyperspectral imaging** with The Imaging Source 
 |----------|----------------|--------|-----------|
 | Windows 10/11 x64 | IC4 (GenTL USB3 Vision) | Yes | Yes (install matching `fw_monitor_hs` wheel) |
 | Linux x64 | IC4 | Yes | Yes (install matching `fw_monitor_hs` wheel) |
-| macOS (Apple Silicon) | Aravis | Yes | Yes (wheel included in repo + GDAL) |
+| macOS (Apple Silicon) | Aravis | Yes | Yes (wheel included in repo) |
 
 ---
 
@@ -19,7 +19,6 @@ Web application for **line-scan hyperspectral imaging** with The Imaging Source 
 | **HSI library** | `fw_monitor_hs` wheel → imports as `hs` |
 | **Camera (Windows/Linux)** | IC Imaging Control 4 + GenTL USB3 Vision driver |
 | **Camera (macOS)** | Aravis (`brew install aravis`) |
-| **HSI export (macOS)** | GDAL (`brew install gdal`) |
 
 ---
 
@@ -87,13 +86,6 @@ Use a **cp310** wheel built for your OS and architecture from your `fw_monitor_h
 
 - edit the wheel filename in `requirements-dev.txt`, or  
 - install directly: `pip install ./fw_monitor_hs-<version>-cp310-<platform>.whl`
-
-**macOS — GDAL (GeoTIFF / ENVI export)**
-
-```bash
-brew install gdal
-pip install "GDAL==$(gdal-config --version)"
-```
 
 **Development without HSI hardware/library**
 
@@ -245,7 +237,7 @@ More detail: [docs/README.md](docs/README.md)
 | Wrong Python version in venv | `rm -rf .venv && python3.10 -m venv .venv` then reinstall |
 | `npm run build` fails on macOS (`bad interpreter`) | Files copied via Telegram may be quarantined: `xattr -dr com.apple.quarantine frontend/node_modules` |
 | Build metadata not found for `*_frames` | Metadata file must be `<name>_build_params.json` (not `<name>_frames_build_params.json`) |
-| HSI export fails on macOS | Install GDAL: `brew install gdal && pip install "GDAL==$(gdal-config --version)"` |
+| HSI TIFF save/load fails | Reinstall deps: `pip install -r requirements-dev.txt` (`rasterio` is pulled in via `fw_monitor_hs`) |
 
 ---
 
