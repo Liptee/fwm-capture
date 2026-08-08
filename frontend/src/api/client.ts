@@ -10,6 +10,8 @@ import type {
   RecordingConfig,
   RecordingStatus,
   Roi,
+  SliderDevice,
+  SliderStatus,
 } from '../types/api'
 
 const API = '/api/v1'
@@ -42,6 +44,27 @@ export const api = {
     }),
   disconnectCamera: () =>
     request<{ connected: boolean }>('/camera/disconnect', { method: 'POST' }),
+
+  scanSliders: () => request<SliderDevice[]>('/slider/devices'),
+  getSliderStatus: () => request<SliderStatus>('/slider/status'),
+  connectSlider: (identifier: string) =>
+    request<SliderStatus>('/slider/connect', {
+      method: 'POST',
+      body: JSON.stringify({ identifier }),
+    }),
+  disconnectSlider: () =>
+    request<SliderStatus>('/slider/disconnect', { method: 'POST' }),
+  jogSlider: (direction: 'left' | 'right', speed = 964) =>
+    request<SliderStatus>('/slider/jog', {
+      method: 'POST',
+      body: JSON.stringify({ direction, speed }),
+    }),
+  stopSlider: () => request<SliderStatus>('/slider/stop', { method: 'POST' }),
+  emergencyStopSlider: () =>
+    request<SliderStatus>('/slider/emergency-stop', { method: 'POST' }),
+  setSliderPoint: (point: 'a' | 'b') =>
+    request<SliderStatus>(`/slider/points/${point}`, { method: 'POST' }),
+
   getModes: () => request<{ modes: CaptureMode[] }>('/camera/modes'),
   getProperties: () => request<{ properties: CameraProperty[] }>('/camera/properties'),
   patchProperties: (properties: Record<string, number | string>) =>

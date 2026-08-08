@@ -14,7 +14,8 @@ from tis_camera.gentl_env import ensure_gentl_path
 
 from services.capture.service import CaptureService
 from services.hsi.service import HsiBuildService
-from services.web_api.routers import camera, files, hsi, recording, ws
+from services.slider.service import YcOnionSliderService
+from services.web_api.routers import camera, files, hsi, recording, slider, ws
 from shared.paths import (
     CALIBRATION_DIR,
     DEFAULT_CALIBRATION_PROFILE,
@@ -38,6 +39,7 @@ async def lifespan(app: FastAPI):
         recordings_dir=RECORDINGS_DIR,
         calibration_dir=CALIBRATION_DIR,
     )
+    app.state.slider_service = YcOnionSliderService()
     hsi_backend = os.environ.get("HSI_BACKEND", "fw_monitor_hs")
     if hsi_backend == "fw-monitor":
         hsi_backend = "fw_monitor_hs"
@@ -49,6 +51,7 @@ async def lifespan(app: FastAPI):
     app.state.calibration_dir = CALIBRATION_DIR
     app.state.default_calibration_profile = DEFAULT_CALIBRATION_PROFILE
     yield
+    await app.state.slider_service.disconnect()
     await app.state.capture_service.disconnect()
     get_camera_backend().shutdown_library()
 
@@ -75,6 +78,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(camera.router, prefix="/api/v1/camera", tags=["camera"])
+    app.include_router(slider.router, prefix="/api/v1/slider", tags=["slider"])
     app.include_router(recording.router, prefix="/api/v1/recording", tags=["recording"])
     app.include_router(hsi.router, prefix="/api/v1/hsi", tags=["hsi"])
     app.include_router(files.router, prefix="/api/v1/files", tags=["files"])

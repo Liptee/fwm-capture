@@ -3,6 +3,7 @@ uvicorn[standard]>=0.27
 pydantic>=2.0
 python-multipart
 websockets
+bleak>=3.0,<4
 pillow
 numpy>=1.26
 opencv-python-headless>=4.8

@@ -9,6 +9,34 @@ export interface CameraStatus {
   error: string | null
 }
 
+export interface SliderDevice {
+  identifier: string
+  name: string
+  local_name: string | null
+  rssi: number | null
+  device_id: string
+}
+
+export interface SliderStatus {
+  connected: boolean
+  identifier: string | null
+  name: string | null
+  model: string | null
+  firmware: string | null
+  manufacturer: string | null
+  device_id: string | null
+  battery_percent: number | null
+  low_battery: boolean
+  status_ready: boolean
+  coordinate: number | null
+  velocity: number | null
+  point_a: number | null
+  point_b: number | null
+  points_ready: boolean
+  jogging: boolean
+  error: string | null
+}
+
 export interface CaptureMode {
   id: string
   width: number

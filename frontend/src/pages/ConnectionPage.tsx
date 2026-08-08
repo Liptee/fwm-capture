@@ -1,3 +1,7 @@
+import BluetoothIcon from '@mui/icons-material/Bluetooth'
+import ChevronLeftIcon from '@mui/icons-material/ChevronLeft'
+import ChevronRightIcon from '@mui/icons-material/ChevronRight'
+import SearchIcon from '@mui/icons-material/Search'
 import {
   Alert,
   Box,
@@ -6,80 +10,215 @@ import {
   CardContent,
   Chip,
   CircularProgress,
+  Divider,
   Stack,
   TextField,
   Typography,
 } from '@mui/material'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
+import type { SliderDevice, SliderStatus } from '../types/api'
+
+const sliderQueryKey = ['slider-status'] as const
 
 export function ConnectionPage() {
   const queryClient = useQueryClient()
   const [serial, setSerial] = useState('')
-  const [error, setError] = useState<string | null>(null)
+  const [cameraError, setCameraError] = useState<string | null>(null)
+  const [sliderError, setSliderError] = useState<string | null>(null)
+  const [devices, setDevices] = useState<SliderDevice[] | null>(null)
+  const activeJog = useRef(false)
+  const jogHeartbeat = useRef<number | null>(null)
+  const jogCommandChain = useRef<Promise<SliderStatus | undefined>>(Promise.resolve(undefined))
 
-  const { data: status, isLoading } = useQuery({
+  const { data: cameraStatus, isLoading: cameraLoading } = useQuery({
     queryKey: ['camera-status'],
     queryFn: api.getCameraStatus,
     refetchInterval: 2000,
   })
 
-  const connect = useMutation({
+  const { data: sliderStatus } = useQuery({
+    queryKey: sliderQueryKey,
+    queryFn: api.getSliderStatus,
+    refetchInterval: (query) => (query.state.data?.connected ? 1000 : 5000),
+  })
+
+  useEffect(() => {
+    if (cameraStatus?.connected) setCameraError(null)
+  }, [cameraStatus?.connected])
+
+  const connectCamera = useMutation({
     mutationFn: () => api.connectCamera(serial.trim() || undefined),
     onSuccess: () => {
-      setError(null)
+      setCameraError(null)
       queryClient.invalidateQueries({ queryKey: ['camera-status'] })
     },
-    onError: (err: Error) => setError(err.message),
+    onError: (err: Error) => setCameraError(err.message),
   })
 
-  const disconnect = useMutation({
+  const disconnectCamera = useMutation({
     mutationFn: api.disconnectCamera,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['camera-status'] }),
-    onError: (err: Error) => setError(err.message),
+    onError: (err: Error) => setCameraError(err.message),
   })
 
-  if (isLoading && !status) {
-    return <CircularProgress />
+  const scanSliders = useMutation({
+    mutationFn: api.scanSliders,
+    onSuccess: (found) => {
+      setDevices(found)
+      setSliderError(null)
+    },
+    onError: (err: Error) => setSliderError(err.message),
+  })
+
+  const connectSlider = useMutation({
+    mutationFn: api.connectSlider,
+    onSuccess: (status) => {
+      queryClient.setQueryData(sliderQueryKey, status)
+      setSliderError(null)
+    },
+    onError: (err: Error) => setSliderError(err.message),
+  })
+
+  const disconnectSlider = useMutation({
+    mutationFn: api.disconnectSlider,
+    onSuccess: (status) => {
+      queryClient.setQueryData(sliderQueryKey, status)
+      setDevices(null)
+    },
+    onError: (err: Error) => setSliderError(err.message),
+  })
+
+  const setPoint = useMutation({
+    mutationFn: api.setSliderPoint,
+    onSuccess: (status) => {
+      queryClient.setQueryData(sliderQueryKey, status)
+      setSliderError(null)
+    },
+    onError: (err: Error) => setSliderError(err.message),
+  })
+
+  const clearJogHeartbeat = useCallback(() => {
+    if (jogHeartbeat.current != null) {
+      window.clearInterval(jogHeartbeat.current)
+      jogHeartbeat.current = null
+    }
+  }, [])
+
+  const queueJog = useCallback((direction: 'left' | 'right') => {
+    const command = jogCommandChain.current
+      .catch(() => undefined)
+      .then(() => api.jogSlider(direction))
+    jogCommandChain.current = command
+    void command
+      .then((status) => queryClient.setQueryData(sliderQueryKey, status))
+      .catch((err: Error) => {
+        activeJog.current = false
+        clearJogHeartbeat()
+        setSliderError(err.message)
+      })
+  }, [clearJogHeartbeat, queryClient])
+
+  const stopJog = useCallback((force = false) => {
+    if (!activeJog.current && !force) return
+    activeJog.current = false
+    clearJogHeartbeat()
+    const stopCommand = jogCommandChain.current
+      .catch(() => undefined)
+      .then(() => api.stopSlider())
+    jogCommandChain.current = stopCommand
+    void stopCommand
+      .then((status) => queryClient.setQueryData(sliderQueryKey, status))
+      .catch(async (stopError: Error) => {
+        try {
+          const status = await api.emergencyStopSlider()
+          queryClient.setQueryData(sliderQueryKey, status)
+        } catch (emergencyError) {
+          const message = emergencyError instanceof Error ? emergencyError.message : stopError.message
+          setSliderError(`Остановка не подтверждена: ${message}`)
+        }
+      })
+  }, [clearJogHeartbeat, queryClient])
+
+  const startJog = (direction: 'left' | 'right') => {
+    if (activeJog.current) return
+    activeJog.current = true
+    setSliderError(null)
+    queueJog(direction)
+    jogHeartbeat.current = window.setInterval(() => {
+      if (activeJog.current) queueJog(direction)
+    }, 500)
   }
 
-  const connected = status?.connected ?? false
+  useEffect(() => {
+    const pointerReleaseStop = () => stopJog()
+    const safetyStop = () => stopJog()
+    const pageHideStop = () => {
+      if (!activeJog.current) return
+      stopJog()
+      navigator.sendBeacon('/api/v1/slider/emergency-stop')
+    }
+    const visibilityStop = () => {
+      if (document.visibilityState === 'hidden') pageHideStop()
+    }
+    window.addEventListener('pointerup', pointerReleaseStop)
+    window.addEventListener('pointercancel', pointerReleaseStop)
+    window.addEventListener('blur', safetyStop)
+    window.addEventListener('pagehide', pageHideStop)
+    document.addEventListener('visibilitychange', visibilityStop)
+    return () => {
+      window.removeEventListener('pointerup', pointerReleaseStop)
+      window.removeEventListener('pointercancel', pointerReleaseStop)
+      window.removeEventListener('blur', safetyStop)
+      window.removeEventListener('pagehide', pageHideStop)
+      document.removeEventListener('visibilitychange', visibilityStop)
+      clearJogHeartbeat()
+      if (activeJog.current) navigator.sendBeacon('/api/v1/slider/emergency-stop')
+    }
+  }, [clearJogHeartbeat, stopJog])
+
+  if (cameraLoading && !cameraStatus) return <CircularProgress />
+
+  const cameraConnected = cameraStatus?.connected ?? false
+  const sliderConnected = sliderStatus?.connected ?? false
 
   return (
     <Stack spacing={3}>
-      <Typography variant="h5">Подключение камеры</Typography>
-
-      {error && <Alert severity="error">{error}</Alert>}
+      <Typography variant="h5">Подключение оборудования</Typography>
 
       <Card>
         <CardContent>
-          <Stack direction="row" spacing={2} sx={{ mb: 2, alignItems: 'center' }}>
-            <Typography variant="subtitle1">Статус</Typography>
+          <Stack direction="row" spacing={1.5} sx={{ mb: 2, alignItems: 'center' }}>
+            <Chip label="1" color="primary" size="small" />
+            <Typography variant="h6">Камера</Typography>
             <Chip
-              label={connected ? 'Подключена' : 'Не подключена'}
-              color={connected ? 'success' : 'default'}
+              label={cameraConnected ? 'Подключена' : 'Не подключена'}
+              color={cameraConnected ? 'success' : 'default'}
+              size="small"
             />
           </Stack>
 
-          {connected && status && (
+          {cameraError && <Alert severity="error" sx={{ mb: 2 }}>{cameraError}</Alert>}
+
+          {cameraConnected && cameraStatus && (
             <Box sx={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 1, mb: 2 }}>
               <Typography color="text.secondary">Модель</Typography>
-              <Typography>{status.model}</Typography>
+              <Typography>{cameraStatus.model}</Typography>
               <Typography color="text.secondary">Serial</Typography>
-              <Typography>{status.serial}</Typography>
+              <Typography>{cameraStatus.serial}</Typography>
               <Typography color="text.secondary">Производитель</Typography>
-              <Typography>{status.vendor}</Typography>
+              <Typography>{cameraStatus.vendor}</Typography>
               <Typography color="text.secondary">Интерфейс</Typography>
-              <Typography>{status.usb_speed}</Typography>
+              <Typography>{cameraStatus.usb_speed}</Typography>
             </Box>
           )}
 
-          {!connected && (
+          {!cameraConnected && (
             <TextField
               label="Serial (опционально)"
               value={serial}
-              onChange={(e) => setSerial(e.target.value)}
+              onChange={(event) => setSerial(event.target.value)}
               placeholder="02524135"
               fullWidth
               sx={{ mb: 2 }}
@@ -89,21 +228,285 @@ export function ConnectionPage() {
           <Stack direction="row" spacing={2}>
             <Button
               variant="contained"
-              onClick={() => connect.mutate()}
-              disabled={connected || connect.isPending}
+              onClick={() => connectCamera.mutate()}
+              disabled={cameraConnected || connectCamera.isPending}
             >
               Подключить
             </Button>
             <Button
               variant="outlined"
-              onClick={() => disconnect.mutate()}
-              disabled={!connected || disconnect.isPending}
+              onClick={() => disconnectCamera.mutate()}
+              disabled={!cameraConnected || disconnectCamera.isPending}
             >
               Отключить
             </Button>
           </Stack>
         </CardContent>
       </Card>
+
+      <Card>
+        <CardContent>
+          <Stack direction="row" spacing={1.5} sx={{ mb: 2, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Chip label="2" color="primary" size="small" />
+            <Typography variant="h6">Моторизованный слайдер</Typography>
+            <Chip label="Опционально" variant="outlined" size="small" />
+            <Chip
+              label={sliderConnected ? 'Подключён' : 'Не подключён'}
+              color={sliderConnected ? 'success' : 'default'}
+              size="small"
+            />
+          </Stack>
+
+          {!cameraConnected && (
+            <Alert severity="info">Сначала подключите камеру. Слайдер можно пропустить.</Alert>
+          )}
+
+          {sliderError && (
+            <Alert severity="error" sx={{ mb: 2 }}>{sliderError}</Alert>
+          )}
+
+          {!sliderConnected && (
+            <Box sx={{ mt: 2, mb: cameraConnected ? 0 : 2 }}>
+              <Button
+                variant="outlined"
+                color="error"
+                onClick={() => {
+                  void api.emergencyStopSlider().catch((err: Error) => setSliderError(err.message))
+                }}
+              >
+                Аварийный стоп слайдера
+              </Button>
+            </Box>
+          )}
+
+          {cameraConnected && !sliderConnected && (
+            <Stack spacing={2}>
+              <Typography color="text.secondary">
+                Включите мотор слайдера и закройте приложение YC Onion перед поиском.
+              </Typography>
+              <Box>
+                <Button
+                  variant="contained"
+                  startIcon={scanSliders.isPending ? <CircularProgress size={18} /> : <SearchIcon />}
+                  onClick={() => scanSliders.mutate()}
+                  disabled={scanSliders.isPending}
+                >
+                  {scanSliders.isPending ? 'Ищу…' : 'Найти слайдер'}
+                </Button>
+              </Box>
+
+              {devices?.length === 0 && (
+                <Alert severity="warning">Совместимый YC Onion с сервисом FFE0 не найден.</Alert>
+              )}
+
+              {devices?.map((device) => (
+                <Card key={device.identifier} variant="outlined">
+                  <CardContent>
+                    <Stack
+                      direction={{ xs: 'column', sm: 'row' }}
+                      spacing={2}
+                      sx={{ alignItems: { sm: 'center' } }}
+                    >
+                      <BluetoothIcon color="primary" />
+                      <Box sx={{ flexGrow: 1 }}>
+                        <Typography sx={{ fontWeight: 600 }}>{device.name}</Typography>
+                        <Typography variant="body2" color="text.secondary">
+                          {device.local_name ?? 'Без рекламного имени'} · ID {device.device_id}
+                          {device.rssi != null ? ` · ${device.rssi} dBm` : ''}
+                        </Typography>
+                      </Box>
+                      <Button
+                        variant="contained"
+                        onClick={() => connectSlider.mutate(device.identifier)}
+                        disabled={connectSlider.isPending}
+                      >
+                        Подключить
+                      </Button>
+                    </Stack>
+                  </CardContent>
+                </Card>
+              ))}
+            </Stack>
+          )}
+
+          {cameraConnected && sliderConnected && sliderStatus && (
+            <SliderSetup
+              status={sliderStatus}
+              pointPending={setPoint.isPending}
+              disconnectPending={disconnectSlider.isPending}
+              onStartJog={startJog}
+              onStopJog={() => stopJog()}
+              onEmergencyStop={() => stopJog(true)}
+              onSetPoint={(point) => setPoint.mutate(point)}
+              onDisconnect={() => disconnectSlider.mutate()}
+            />
+          )}
+        </CardContent>
+      </Card>
+    </Stack>
+  )
+}
+
+interface SliderSetupProps {
+  status: SliderStatus
+  pointPending: boolean
+  disconnectPending: boolean
+  onStartJog: (direction: 'left' | 'right') => void
+  onStopJog: () => void
+  onEmergencyStop: () => void
+  onSetPoint: (point: 'a' | 'b') => void
+  onDisconnect: () => void
+}
+
+function SliderSetup({
+  status,
+  pointPending,
+  disconnectPending,
+  onStartJog,
+  onStopJog,
+  onEmergencyStop,
+  onSetPoint,
+  onDisconnect,
+}: SliderSetupProps) {
+  const canSetB = status.point_a != null && status.coordinate != null && status.coordinate > status.point_a
+  const movementReady = status.status_ready && !status.error
+
+  return (
+    <Stack spacing={2.5}>
+      {status.low_battery && (
+        <Alert severity="warning">
+          Низкий заряд слайдера: {status.battery_percent}%. Перед съёмкой рекомендуется зарядить мотор.
+        </Alert>
+      )}
+      {status.error && <Alert severity="warning">{status.error}</Alert>}
+      {!status.status_ready && (
+        <Alert severity="info">
+          Связь Bluetooth сохранена, но координата ещё не получена. Движение заблокировано; STOP доступен.
+        </Alert>
+      )}
+
+      <Box
+        sx={{
+          display: 'grid',
+          gridTemplateColumns: { xs: '1fr', sm: 'repeat(4, minmax(0, 1fr))' },
+          gap: 2,
+        }}
+      >
+        <Box>
+          <Typography variant="caption" color="text.secondary">Устройство</Typography>
+          <Typography>{status.name}</Typography>
+        </Box>
+        <Box>
+          <Typography variant="caption" color="text.secondary">ID</Typography>
+          <Typography>{status.device_id}</Typography>
+        </Box>
+        <Box>
+          <Typography variant="caption" color="text.secondary">Заряд</Typography>
+          <Typography>{status.battery_percent != null ? `${status.battery_percent}%` : '—'}</Typography>
+        </Box>
+        <Box>
+          <Typography variant="caption" color="text.secondary">Координата</Typography>
+          <Typography>{status.coordinate ?? '—'}</Typography>
+        </Box>
+      </Box>
+
+      <Divider />
+
+      <Box>
+        <Typography variant="subtitle1" sx={{ fontWeight: 600 }} gutterBottom>Настройка точек A и B</Typography>
+        <Typography color="text.secondary">
+          Если смотреть на мотор: A находится слева, B — справа. Удерживайте стрелку для движения,
+          отпустите для остановки.
+        </Typography>
+      </Box>
+
+      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
+        <Button
+          fullWidth
+          variant="outlined"
+          size="large"
+          startIcon={<ChevronLeftIcon />}
+          onPointerDown={(event) => {
+            event.preventDefault()
+            event.currentTarget.setPointerCapture(event.pointerId)
+            onStartJog('left')
+          }}
+          onPointerUp={() => onStopJog()}
+          onPointerCancel={() => onStopJog()}
+          onLostPointerCapture={() => onStopJog()}
+          onContextMenu={(event) => event.preventDefault()}
+          disabled={!movementReady}
+          sx={{ minHeight: 88, touchAction: 'none', fontSize: 18 }}
+        >
+          Влево
+        </Button>
+        <Button
+          fullWidth
+          variant="outlined"
+          size="large"
+          endIcon={<ChevronRightIcon />}
+          onPointerDown={(event) => {
+            event.preventDefault()
+            event.currentTarget.setPointerCapture(event.pointerId)
+            onStartJog('right')
+          }}
+          onPointerUp={() => onStopJog()}
+          onPointerCancel={() => onStopJog()}
+          onLostPointerCapture={() => onStopJog()}
+          onContextMenu={(event) => event.preventDefault()}
+          disabled={!movementReady}
+          sx={{ minHeight: 88, touchAction: 'none', fontSize: 18 }}
+        >
+          Вправо
+        </Button>
+      </Stack>
+
+      <Button
+        variant="contained"
+        color="error"
+        size="large"
+        onClick={onEmergencyStop}
+        sx={{ minHeight: 56, fontWeight: 700 }}
+      >
+        СТОП
+      </Button>
+
+      <Box
+        sx={{
+          display: 'grid',
+          gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' },
+          gap: 2,
+        }}
+      >
+        <Button
+          variant={status.point_a == null ? 'contained' : 'outlined'}
+          onClick={() => onSetPoint('a')}
+          disabled={status.coordinate == null || pointPending || status.jogging}
+        >
+          {status.point_a == null ? 'Установить точку A' : `A = ${status.point_a}`}
+        </Button>
+        <Button
+          variant={status.point_a != null && status.point_b == null ? 'contained' : 'outlined'}
+          onClick={() => onSetPoint('b')}
+          disabled={!canSetB || pointPending || status.jogging}
+        >
+          {status.point_b == null ? 'Установить точку B' : `B = ${status.point_b}`}
+        </Button>
+      </Box>
+
+      {status.points_ready ? (
+        <Alert severity="success">Точки A и B установлены. Слайдер готов к настройке прохода.</Alert>
+      ) : status.point_a == null ? (
+        <Alert severity="info">Переместите каретку к левой границе и установите точку A.</Alert>
+      ) : (
+        <Alert severity="info">Переместите каретку правее A и установите точку B.</Alert>
+      )}
+
+      <Box>
+        <Button variant="outlined" color="inherit" onClick={onDisconnect} disabled={disconnectPending}>
+          Отключить слайдер
+        </Button>
+      </Box>
     </Stack>
   )
 }

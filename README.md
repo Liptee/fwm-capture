@@ -2,6 +2,11 @@
 
 Web application for **line-scan hyperspectral imaging** with The Imaging Source **DMM 37UX252-ML** camera: connect, live preview, record push-broom scans, and assemble HSI cubes using the **fw_monitor_hs** library (Python package `hs`).
 
+The connection page also supports an optional **YC Onion BLE motorized slider**:
+device discovery, connection and battery status, manual jog, and selection of
+A/B scan endpoints. Close the YC Onion companion app before connecting, since
+only one BLE central can own the slider connection at a time.
+
 | Platform | Camera backend | Web UI | HSI build |
 |----------|----------------|--------|-----------|
 | Windows 10/11 x64 | IC4 (GenTL USB3 Vision) | Yes | Yes (install matching `fw_monitor_hs` wheel) |
