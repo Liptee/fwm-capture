@@ -177,9 +177,15 @@ Continuous jog command `0101` remains active until the motor receives `0102`;
 losing a browser event is therefore unsafe. The web controller uses several
 independent protections:
 
-- point-setup jog speed defaults to `964`, not the maximum `74800`;
-- browser jog and stop requests are serialized so a late start cannot overtake stop;
-- while a direction button is held, the browser sends a 500 ms heartbeat;
+- point-setup speed is adjustable from 20% to 100% and defaults to 90%
+  (`60033`); intermediate values use piecewise-linear interpolation between
+  the captured 20%, 50%, and 100% commands;
+- the browser keeps at most one jog request in flight; 500 ms heartbeat ticks are
+  skipped while that request is pending instead of accumulating in a queue;
+- every browser motion command has an increasing sequence number, so the server
+  rejects a delayed jog after a newer stop;
+- stop bypasses status-response waits, and is repeated after an already-started
+  jog request settles for compatibility with an older running backend;
 - the server automatically sends stop after 1.5 seconds without a heartbeat;
 - pointer release/cancel, focus loss, page hide and component teardown send stop;
 - a red `STOP` button is shown while connected;

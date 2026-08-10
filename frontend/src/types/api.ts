@@ -34,6 +34,7 @@ export interface SliderStatus {
   point_b: number | null
   points_ready: boolean
   jogging: boolean
+  status_warning: string | null
   error: string | null
 }
 

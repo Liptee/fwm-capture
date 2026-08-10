@@ -28,4 +28,5 @@ class SliderStatus(BaseModel):
     point_b: int | None = None
     points_ready: bool = False
     jogging: bool = False
+    status_warning: str | None = None
     error: str | None = None

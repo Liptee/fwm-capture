@@ -11,6 +11,7 @@ import {
   Chip,
   CircularProgress,
   Divider,
+  Slider,
   Stack,
   TextField,
   Typography,
@@ -21,6 +22,25 @@ import { api } from '../api/client'
 import type { SliderDevice, SliderStatus } from '../types/api'
 
 const sliderQueryKey = ['slider-status'] as const
+const DEFAULT_SLIDER_SPEED_PERCENT = 90
+const SLIDER_SPEED_ANCHORS = [
+  { percent: 0, speed: 0 },
+  { percent: 20, speed: 167 },
+  { percent: 50, speed: 964 },
+  { percent: 100, speed: 74800 },
+] as const
+
+function sliderSpeedCommandForPercent(percent: number): number {
+  for (let index = 0; index < SLIDER_SPEED_ANCHORS.length - 1; index += 1) {
+    const low = SLIDER_SPEED_ANCHORS[index]
+    const high = SLIDER_SPEED_ANCHORS[index + 1]
+    if (percent <= high.percent) {
+      const ratio = (percent - low.percent) / (high.percent - low.percent)
+      return Math.round(low.speed + ratio * (high.speed - low.speed))
+    }
+  }
+  return SLIDER_SPEED_ANCHORS[SLIDER_SPEED_ANCHORS.length - 1].speed
+}
 
 export function ConnectionPage() {
   const queryClient = useQueryClient()
@@ -28,9 +48,14 @@ export function ConnectionPage() {
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [sliderError, setSliderError] = useState<string | null>(null)
   const [devices, setDevices] = useState<SliderDevice[] | null>(null)
+  const [manualJogActive, setManualJogActive] = useState(false)
+  const [sliderStopping, setSliderStopping] = useState(false)
   const activeJog = useRef(false)
   const jogHeartbeat = useRef<number | null>(null)
-  const jogCommandChain = useRef<Promise<SliderStatus | undefined>>(Promise.resolve(undefined))
+  const jogRequest = useRef<Promise<SliderStatus> | null>(null)
+  const jogGeneration = useRef(0)
+  const controlSequence = useRef(Date.now() * 1000)
+  const stopInProgress = useRef(false)
 
   const { data: cameraStatus, isLoading: cameraLoading } = useQuery({
     queryKey: ['camera-status'],
@@ -106,49 +131,96 @@ export function ConnectionPage() {
     }
   }, [])
 
-  const queueJog = useCallback((direction: 'left' | 'right') => {
-    const command = jogCommandChain.current
-      .catch(() => undefined)
-      .then(() => api.jogSlider(direction))
-    jogCommandChain.current = command
+  const nextControlSequence = useCallback(() => {
+    controlSequence.current += 1
+    return controlSequence.current
+  }, [])
+
+  const queueJog = useCallback((direction: 'left' | 'right', speed: number) => {
+    if (!activeJog.current || jogRequest.current != null) return
+    const generation = jogGeneration.current
+    const command = api.jogSlider(direction, speed, nextControlSequence())
+    jogRequest.current = command
     void command
       .then((status) => queryClient.setQueryData(sliderQueryKey, status))
       .catch((err: Error) => {
+        if (generation !== jogGeneration.current || !activeJog.current) return
         activeJog.current = false
+        setManualJogActive(false)
         clearJogHeartbeat()
         setSliderError(err.message)
+        void api.emergencyStopSlider(nextControlSequence())
+          .then((status) => queryClient.setQueryData(sliderQueryKey, status))
+          .catch((stopError: Error) => {
+            setSliderError(`Команда движения завершилась ошибкой; STOP не подтверждён: ${stopError.message}`)
+          })
       })
-  }, [clearJogHeartbeat, queryClient])
+      .finally(() => {
+        if (jogRequest.current === command) jogRequest.current = null
+      })
+  }, [clearJogHeartbeat, nextControlSequence, queryClient])
 
   const stopJog = useCallback((force = false) => {
     if (!activeJog.current && !force) return
+    const generation = jogGeneration.current
+    const pendingJog = jogRequest.current
     activeJog.current = false
+    setManualJogActive(false)
     clearJogHeartbeat()
-    const stopCommand = jogCommandChain.current
-      .catch(() => undefined)
-      .then(() => api.stopSlider())
-    jogCommandChain.current = stopCommand
-    void stopCommand
-      .then((status) => queryClient.setQueryData(sliderQueryKey, status))
-      .catch(async (stopError: Error) => {
-        try {
-          const status = await api.emergencyStopSlider()
-          queryClient.setQueryData(sliderQueryKey, status)
-        } catch (emergencyError) {
-          const message = emergencyError instanceof Error ? emergencyError.message : stopError.message
-          setSliderError(`Остановка не подтверждена: ${message}`)
-        }
-      })
-  }, [clearJogHeartbeat, queryClient])
 
-  const startJog = (direction: 'left' | 'right') => {
-    if (activeJog.current) return
+    stopInProgress.current = true
+    setSliderStopping(true)
+    void (async () => {
+      try {
+        let status: SliderStatus
+        try {
+          status = await api.stopSlider(nextControlSequence())
+        } catch {
+          status = await api.emergencyStopSlider(nextControlSequence())
+        }
+        queryClient.setQueryData(sliderQueryKey, status)
+
+        // A request that had already reached fetch() may finish after the first
+        // STOP on an older backend. Repeat STOP after it settles; the backend
+        // sequence guard also rejects that stale jog on updated installations.
+        if (pendingJog != null) {
+          await pendingJog.catch(() => undefined)
+          if (!activeJog.current && generation === jogGeneration.current) {
+            status = await api.emergencyStopSlider(nextControlSequence())
+            queryClient.setQueryData(sliderQueryKey, status)
+          }
+        }
+        setSliderError(null)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        setSliderError(`Остановка не подтверждена: ${message}`)
+      } finally {
+        if (generation === jogGeneration.current) {
+          stopInProgress.current = false
+          setSliderStopping(false)
+        }
+      }
+    })()
+  }, [clearJogHeartbeat, nextControlSequence, queryClient])
+
+  const startJog = (direction: 'left' | 'right', speed: number) => {
+    if (activeJog.current || stopInProgress.current) return
+    jogGeneration.current += 1
     activeJog.current = true
+    setManualJogActive(true)
     setSliderError(null)
-    queueJog(direction)
+    queueJog(direction, speed)
     jogHeartbeat.current = window.setInterval(() => {
-      if (activeJog.current) queueJog(direction)
+      if (activeJog.current) queueJog(direction, speed)
     }, 500)
+  }
+
+  const setSliderPoint = (point: 'a' | 'b') => {
+    if (activeJog.current || stopInProgress.current) {
+      stopJog(true)
+      return
+    }
+    setPoint.mutate(point)
   }
 
   useEffect(() => {
@@ -334,10 +406,12 @@ export function ConnectionPage() {
               status={sliderStatus}
               pointPending={setPoint.isPending}
               disconnectPending={disconnectSlider.isPending}
+              jogActive={manualJogActive}
+              stopping={sliderStopping}
               onStartJog={startJog}
               onStopJog={() => stopJog()}
               onEmergencyStop={() => stopJog(true)}
-              onSetPoint={(point) => setPoint.mutate(point)}
+              onSetPoint={setSliderPoint}
               onDisconnect={() => disconnectSlider.mutate()}
             />
           )}
@@ -351,7 +425,9 @@ interface SliderSetupProps {
   status: SliderStatus
   pointPending: boolean
   disconnectPending: boolean
-  onStartJog: (direction: 'left' | 'right') => void
+  jogActive: boolean
+  stopping: boolean
+  onStartJog: (direction: 'left' | 'right', speed: number) => void
   onStopJog: () => void
   onEmergencyStop: () => void
   onSetPoint: (point: 'a' | 'b') => void
@@ -362,14 +438,18 @@ function SliderSetup({
   status,
   pointPending,
   disconnectPending,
+  jogActive,
+  stopping,
   onStartJog,
   onStopJog,
   onEmergencyStop,
   onSetPoint,
   onDisconnect,
 }: SliderSetupProps) {
+  const [speedPercent, setSpeedPercent] = useState(DEFAULT_SLIDER_SPEED_PERCENT)
   const canSetB = status.point_a != null && status.coordinate != null && status.coordinate > status.point_a
-  const movementReady = status.status_ready && !status.error
+  const speedCommand = sliderSpeedCommandForPercent(speedPercent)
+  const movementReady = status.status_ready && !status.error && !stopping && speedCommand > 0
 
   return (
     <Stack spacing={2.5}>
@@ -379,6 +459,25 @@ function SliderSetup({
         </Alert>
       )}
       {status.error && <Alert severity="warning">{status.error}</Alert>}
+      {status.status_warning && (
+        <Alert
+          severity="info"
+          variant="filled"
+          sx={{
+            position: 'fixed',
+            top: 80,
+            right: 24,
+            zIndex: (theme) => theme.zIndex.snackbar,
+            maxWidth: 440,
+            boxShadow: 6,
+          }}
+        >
+          {status.status_warning}
+        </Alert>
+      )}
+      {stopping && (
+        <Alert severity="info">Останавливаем слайдер и отбрасываем запоздавшие команды движения…</Alert>
+      )}
       {!status.status_ready && (
         <Alert severity="info">
           Связь Bluetooth сохранена, но координата ещё не получена. Движение заблокировано; STOP доступен.
@@ -420,6 +519,54 @@ function SliderSetup({
         </Typography>
       </Box>
 
+      <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 2, px: 2, py: 1.25 }}>
+        <Stack
+          direction={{ xs: 'column', sm: 'row' }}
+          spacing={{ xs: 0.75, sm: 2 }}
+          sx={{ alignItems: { xs: 'stretch', sm: 'center' } }}
+        >
+          <Box sx={{ minWidth: { sm: 205 } }}>
+            <Typography sx={{ fontWeight: 600 }}>Скорость перемещения</Typography>
+            <Typography variant="caption" color="text.secondary">
+              0% — стоп; опорные измерения: 20%, 50% и 100%
+            </Typography>
+          </Box>
+          <Box sx={{ flexGrow: 1, minWidth: 0, px: 0.75 }}>
+            <Slider
+              size="small"
+              aria-label="Скорость слайдера"
+              value={speedPercent}
+              min={0}
+              max={100}
+              step={1}
+              marks={[
+                { value: 0 },
+                { value: 20 },
+                { value: 50 },
+                { value: 90 },
+                { value: 100 },
+              ]}
+              valueLabelDisplay="auto"
+              valueLabelFormat={(value) => `${value}%`}
+              onChange={(_event, value) => setSpeedPercent(value as number)}
+              disabled={status.jogging || jogActive || stopping}
+              sx={{ display: 'block', my: 0.25 }}
+            />
+            <Stack direction="row" sx={{ justifyContent: 'space-between', mt: -0.25 }}>
+              <Typography variant="caption" color="text.secondary">0%</Typography>
+              <Typography variant="caption" color="text.secondary">100%</Typography>
+            </Stack>
+          </Box>
+          <Chip
+            label={`${speedPercent}%`}
+            size="small"
+            color="primary"
+            variant="outlined"
+            sx={{ alignSelf: { xs: 'flex-end', sm: 'center' }, minWidth: 60 }}
+          />
+        </Stack>
+      </Box>
+
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
         <Button
           fullWidth
@@ -429,7 +576,7 @@ function SliderSetup({
           onPointerDown={(event) => {
             event.preventDefault()
             event.currentTarget.setPointerCapture(event.pointerId)
-            onStartJog('left')
+            onStartJog('left', speedCommand)
           }}
           onPointerUp={() => onStopJog()}
           onPointerCancel={() => onStopJog()}
@@ -448,7 +595,7 @@ function SliderSetup({
           onPointerDown={(event) => {
             event.preventDefault()
             event.currentTarget.setPointerCapture(event.pointerId)
-            onStartJog('right')
+            onStartJog('right', speedCommand)
           }}
           onPointerUp={() => onStopJog()}
           onPointerCancel={() => onStopJog()}
@@ -481,14 +628,14 @@ function SliderSetup({
         <Button
           variant={status.point_a == null ? 'contained' : 'outlined'}
           onClick={() => onSetPoint('a')}
-          disabled={status.coordinate == null || pointPending || status.jogging}
+          disabled={status.coordinate == null || pointPending || status.jogging || jogActive || stopping}
         >
           {status.point_a == null ? 'Установить точку A' : `A = ${status.point_a}`}
         </Button>
         <Button
           variant={status.point_a != null && status.point_b == null ? 'contained' : 'outlined'}
           onClick={() => onSetPoint('b')}
-          disabled={!canSetB || pointPending || status.jogging}
+          disabled={!canSetB || pointPending || status.jogging || jogActive || stopping}
         >
           {status.point_b == null ? 'Установить точку B' : `B = ${status.point_b}`}
         </Button>

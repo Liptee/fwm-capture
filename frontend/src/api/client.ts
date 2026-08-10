@@ -54,14 +54,21 @@ export const api = {
     }),
   disconnectSlider: () =>
     request<SliderStatus>('/slider/disconnect', { method: 'POST' }),
-  jogSlider: (direction: 'left' | 'right', speed = 964) =>
+  jogSlider: (direction: 'left' | 'right', speed = 60033, sequence?: number) =>
     request<SliderStatus>('/slider/jog', {
       method: 'POST',
-      body: JSON.stringify({ direction, speed }),
+      body: JSON.stringify({ direction, speed, sequence }),
     }),
-  stopSlider: () => request<SliderStatus>('/slider/stop', { method: 'POST' }),
-  emergencyStopSlider: () =>
-    request<SliderStatus>('/slider/emergency-stop', { method: 'POST' }),
+  stopSlider: (sequence?: number) =>
+    request<SliderStatus>('/slider/stop', {
+      method: 'POST',
+      body: JSON.stringify({ sequence }),
+    }),
+  emergencyStopSlider: (sequence?: number) =>
+    request<SliderStatus>('/slider/emergency-stop', {
+      method: 'POST',
+      body: JSON.stringify({ sequence }),
+    }),
   setSliderPoint: (point: 'a' | 'b') =>
     request<SliderStatus>(`/slider/points/${point}`, { method: 'POST' }),
 

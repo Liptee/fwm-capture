@@ -39,9 +39,41 @@ PASS_CONFIG_PREFIX = bytes.fromhex("000101")
 PASS_CONFIG_SUFFIX = bytes.fromhex("020000460200")
 CAPTURED_B_TO_A_START_PAYLOAD = bytes.fromhex("020100000000")
 
+# Confirmed points from the YC Onion percentage control.  The firmware curve is
+# strongly nonlinear, so values between captures are interpolated piecewise
+# instead of treating the percentage as a fraction of 74800.
+SPEED_PERCENT_ANCHORS = ((20, 167), (50, 964), (100, 74800))
+MIN_SPEED_PERCENT = SPEED_PERCENT_ANCHORS[0][0]
+MAX_SPEED_PERCENT = SPEED_PERCENT_ANCHORS[-1][0]
+DEFAULT_SPEED_PERCENT = 90
+
 
 class ProtocolError(ValueError):
     """Raised when a YC Onion frame is malformed."""
+
+
+def speed_command_for_percent(percent: int) -> int:
+    """Map the replacement UI percentage onto captured YC Onion speeds."""
+
+    if not isinstance(percent, int) or isinstance(percent, bool):
+        raise ProtocolError("speed percent must be an integer")
+    if not MIN_SPEED_PERCENT <= percent <= MAX_SPEED_PERCENT:
+        raise ProtocolError(
+            f"speed percent must be between {MIN_SPEED_PERCENT} and {MAX_SPEED_PERCENT}"
+        )
+
+    for (low_percent, low_speed), (high_percent, high_speed) in zip(
+        SPEED_PERCENT_ANCHORS, SPEED_PERCENT_ANCHORS[1:]
+    ):
+        if percent <= high_percent:
+            percent_offset = percent - low_percent
+            percent_span = high_percent - low_percent
+            speed_delta = high_speed - low_speed
+            # Positive integer half-up rounding, matching Math.round in the UI.
+            interpolated = (speed_delta * percent_offset + percent_span // 2) // percent_span
+            return low_speed + interpolated
+
+    return SPEED_PERCENT_ANCHORS[-1][1]
 
 
 @dataclass(frozen=True, slots=True)
