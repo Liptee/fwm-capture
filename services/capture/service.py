@@ -76,6 +76,8 @@ class CaptureService:
         binning: Binning | None = None,
         exposure_us: float | None = None,
         gain_db: float | None = None,
+        statistics_y_start: int | None = None,
+        statistics_y_end: int | None = None,
     ) -> None:
         if self._recording.is_recording():
             raise RuntimeError("Cannot start preview during recording")
@@ -100,6 +102,8 @@ class CaptureService:
                 binning=sensor_binning,
                 exposure_us=exposure_us,
                 gain_db=gain_db,
+                statistics_rows=(statistics_y_start, statistics_y_end)
+                if statistics_y_start is not None and statistics_y_end is not None else None,
             )
         )
 
@@ -108,6 +112,9 @@ class CaptureService:
 
     def get_preview_frame(self) -> tuple[bytes | None, int]:
         return self._preview.get_latest_frame()
+
+    def get_preview_sample(self) -> tuple[bytes | None, int, dict | None]:
+        return self._preview.get_latest_sample()
 
     async def start_recording(self, config: RecordingConfig) -> RecordingStatus:
         if not self._manager.is_connected:

@@ -104,3 +104,12 @@ export interface FileEntry {
   format?: string
   hdr_path?: string | null
 }
+
+export interface PreviewStatistics {
+  min: number | null
+  max: number | null
+  roi_y_start?: number
+  roi_y_end?: number
+  frame_height?: number
+  bit_depth: 8 | 16
+}

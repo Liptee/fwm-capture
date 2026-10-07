@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 
 
@@ -43,6 +43,15 @@ class PreviewStartRequest(BaseModel):
     gain_db: float | None = None
     binning: Binning | None = None
     roi: Roi | None = None
+    statistics_y_start: int | None = Field(None, ge=0)
+    statistics_y_end: int | None = Field(None, ge=1)
+
+    @model_validator(mode="after")
+    def validate_statistics_rows(self):
+        start, end = self.statistics_y_start, self.statistics_y_end
+        if (start is None) != (end is None) or (start is not None and end <= start):
+            raise ValueError("Statistics ROI requires 0 <= Y start < Y end")
+        return self
 
 
 
@@ -160,6 +169,8 @@ async def preview_start(request: Request, body: PreviewStartRequest | None = Non
             body.binning,
             body.exposure_us,
             body.gain_db,
+            body.statistics_y_start,
+            body.statistics_y_end,
         )
 
     except RuntimeError as exc:

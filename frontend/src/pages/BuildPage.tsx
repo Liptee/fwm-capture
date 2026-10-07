@@ -1,6 +1,5 @@
 import {
   Alert,
-  Box,
   Button,
   Card,
   CardContent,
@@ -10,12 +9,12 @@ import {
   MenuItem,
   Select,
   Stack,
-  TextField,
   Typography,
 } from '@mui/material'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useSpectralRows } from '../hooks/useSpectralRows'
 import { api } from '../api/client'
 import type { BuildJobStatus } from '../types/api'
 
@@ -23,11 +22,9 @@ export function BuildPage() {
   const navigate = useNavigate()
   const [sourcePath, setSourcePath] = useState('')
   const [darkPath, setDarkPath] = useState('')
-  const [outputName, setOutputName] = useState('hsi_001')
   const [outputFormat, setOutputFormat] = useState<'tiff' | 'envi'>('tiff')
   const [profile, setProfile] = useState('default')
-  const [roiYStart, setRoiYStart] = useState(539)
-  const [roiYEnd, setRoiYEnd] = useState(659)
+  const { rows: spectralRows, valid: spectralRowsValid } = useSpectralRows()
   const [job, setJob] = useState<BuildJobStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -62,11 +59,10 @@ export function BuildPage() {
       api.startBuild({
         source_path: sourcePath,
         calibration_profile: profile,
-        output_name: outputName,
         output_format: outputFormat,
         dark_current_path: darkPath || null,
-        roi_y_start: roiYStart,
-        roi_y_end: roiYEnd,
+        roi_y_start: spectralRows.start,
+        roi_y_end: spectralRows.end,
       }),
     onSuccess: (data) => {
       setError(null)
@@ -137,30 +133,14 @@ export function BuildPage() {
               </Select>
             </FormControl>
 
-            <Typography variant="subtitle2">ROI по высоте кадра (Y, постобработка)</Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1 }}>
-              <TextField
-                label="Y начало"
-                type="number"
-                value={roiYStart}
-                onChange={(e) => setRoiYStart(Number(e.target.value))}
-              />
-              <TextField
-                label="Y конец"
-                type="number"
-                value={roiYEnd}
-                onChange={(e) => setRoiYEnd(Number(e.target.value))}
-              />
-            </Box>
+            <Typography variant="subtitle2">Спектральная область Y: {spectralRows.start}–{spectralRows.end}</Typography>
             <Typography variant="caption" color="text.secondary">
-              Каналов: {Math.max(0, roiYEnd - roiYStart)} (по умолчанию 539–659 = 120)
+              Каналов: {Math.max(0, spectralRows.end - spectralRows.start)}. Настраивается под Preview на вкладке «Съёмка».
             </Typography>
 
-            <TextField
-              label="Имя результата"
-              value={outputName}
-              onChange={(e) => setOutputName(e.target.value)}
-            />
+            <Typography variant="caption" color="text.secondary">
+              Имя итогового файла совпадает с именем источника.
+            </Typography>
 
             <FormControl fullWidth>
               <InputLabel>Формат куба</InputLabel>
@@ -177,7 +157,7 @@ export function BuildPage() {
             <Button
               variant="contained"
               onClick={() => startBuild.mutate()}
-              disabled={!sourcePath || !!running || startBuild.isPending}
+              disabled={!sourcePath || !spectralRowsValid || !!running || startBuild.isPending}
             >
               Build
             </Button>

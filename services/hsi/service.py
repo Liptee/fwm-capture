@@ -437,7 +437,9 @@ class HsiBuildService:
         return profiles
 
     def _run_build(self, job: _BuildJob) -> None:
-        output_name = job.params.output_name or job.job_id
+        source = Path(job.params.source_path)
+        source_name = source.name.removesuffix("_frames") if source.name.endswith("_frames") else source.stem
+        output_name = job.params.output_name or source_name
         output_format = job.params.output_format or "tiff"
         if output_format == "envi":
             output_path = self.hsi_dir / output_name

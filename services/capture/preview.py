@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from tis_camera.ic4_backend import apply_capture_settings, image_buffer_to_bytes
 from tis_camera.modes import fps_from_mode_string
 from tis_camera.roi import SensorRoi
 from tis_camera.video_writer import raw_bytes_to_frame
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .manager import CameraManager
@@ -38,26 +41,45 @@ def _raw_bytes_to_jpeg(
     pitch: int,
     pixel_format: str,
     quality: int,
+    statistics: dict | None = None,
+    statistics_rows: tuple[int, int] | None = None,
 ) -> bytes:
     normalized = pixel_format.strip().lower()
     if normalized in {"mono16", "16"}:
         arr = raw_bytes_to_frame(data, width, height, pitch)
-        arr8 = (arr / 256).astype(np.uint8)
+        arr8 = (arr >> 8).astype(np.uint8)
     else:
-        arr8 = _mono8_from_buffer(data, width, height, pitch)
+        arr = arr8 = _mono8_from_buffer(data, width, height, pitch)
 
+    if statistics is not None:
+        measured = arr
+        if statistics_rows is not None:
+            y_start, y_end = statistics_rows
+            measured = arr[y_start:y_end] if 0 <= y_start < y_end <= height else arr[:0]
+            statistics.update(roi_y_start=y_start, roi_y_end=y_end)
+        statistics.update(
+            min=int(measured.min()) if measured.size else None,
+            max=int(measured.max()) if measured.size else None,
+            bit_depth=16 if normalized in {"mono16", "16"} else 8,
+            frame_height=height,
+        )
     buffer = io.BytesIO()
     Image.fromarray(arr8, mode="L").save(buffer, format="JPEG", quality=quality)
     return buffer.getvalue()
 
 
-def _frame_to_jpeg(image, quality: int = 80) -> bytes:
+def _frame_to_jpeg(
+    image,
+    quality: int = 80,
+    statistics: dict | None = None,
+    statistics_rows: tuple[int, int] | None = None,
+) -> bytes:
     data = image_buffer_to_bytes(image)
     width = image.image_type.width
     height = image.image_type.height
     pitch = image.pitch
     pixel_format = image.image_type.pixel_format.name
-    return _raw_bytes_to_jpeg(data, width, height, pitch, pixel_format, quality)
+    return _raw_bytes_to_jpeg(data, width, height, pitch, pixel_format, quality, statistics, statistics_rows)
 
 
 @dataclass
@@ -80,9 +102,11 @@ class PreviewController:
         self._frame_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._latest_frame: bytes | None = None
+        self._latest_statistics: dict | None = None
         self._frame_number = 0
         self._settings = _PreviewSettings()
         self._settings_epoch = 0
+        self._statistics_rows: tuple[int, int] | None = None
 
     @property
     def is_active(self) -> bool:
@@ -103,7 +127,7 @@ class PreviewController:
         return _PreviewSettings(
             mode=mode,
             pixel_format=pixel_format,
-            max_fps=max(1, min(int(target_fps), 60)),
+            max_fps=max(1, min(int(target_fps), 30)),
             jpeg_quality=jpeg_quality,
             roi=roi,
             binning=binning,
@@ -133,6 +157,8 @@ class PreviewController:
             gain_db,
         )
         with self._settings_lock:
+            if settings == self._settings:
+                return
             self._settings = settings
             self._settings_epoch += 1
 
@@ -146,9 +172,13 @@ class PreviewController:
         binning: SensorBinning | None = None,
         exposure_us: float | None = None,
         gain_db: float | None = None,
+        statistics_rows: tuple[int, int] | None = None,
     ) -> None:
         if not self._manager.is_connected:
             raise RuntimeError("Camera is not connected")
+
+        with self._settings_lock:
+            self._statistics_rows = statistics_rows
 
         self.configure(
             mode=mode,
@@ -178,11 +208,19 @@ class PreviewController:
             self._thread = None
         with self._frame_lock:
             self._latest_frame = None
-            self._frame_number = 0
+            self._latest_statistics = None
 
     def get_latest_frame(self) -> tuple[bytes | None, int]:
         with self._frame_lock:
             return self._latest_frame, self._frame_number
+
+    def get_latest_sample(self) -> tuple[bytes | None, int, dict | None]:
+        with self._frame_lock:
+            return self._latest_frame, self._frame_number, self._latest_statistics
+
+    def _current_statistics_rows(self) -> tuple[int, int] | None:
+        with self._settings_lock:
+            return self._statistics_rows
 
     def _current_settings(self) -> tuple[_PreviewSettings, int]:
         with self._settings_lock:
@@ -328,9 +366,14 @@ class PreviewController:
                             continue
                         image = sink.snap_single(timeout_ms)
                     try:
-                        jpeg = _frame_to_jpeg(image, quality=settings.jpeg_quality)
+                        statistics = {}
+                        jpeg = _frame_to_jpeg(
+                            image, quality=settings.jpeg_quality, statistics=statistics,
+                            statistics_rows=self._current_statistics_rows(),
+                        )
                         with self._frame_lock:
                             self._latest_frame = jpeg
+                            self._latest_statistics = statistics
                             self._frame_number += 1
                     finally:
                         image.release()
@@ -357,6 +400,8 @@ class PreviewController:
         applied_epoch = -1
         interval_s = 1.0 / 60.0
         timeout_us = 500_000
+        missed_frames = 0
+        last_error_log = float("-inf")
 
         try:
             while not self._stop.is_set():
@@ -369,13 +414,22 @@ class PreviewController:
                             if not self._manager._alive():
                                 return
                             session = self._manager._session
+                            # Release the old USB stream before creating another.
+                            # Aravis stream objects own the transport and buffers.
+                            if stream is not None:
+                                session.camera.stop_acquisition()
+                                stream = None
                             stream, timeout_us = self._apply_aravis_stream_settings(
                                 session,
                                 settings,
                             )
                         applied_epoch = epoch
+                        missed_frames = 0
                         time.sleep(0.05)
                     except Exception:
+                        if time.monotonic() - last_error_log > 5:
+                            logger.warning("Failed to configure camera preview", exc_info=True)
+                            last_error_log = time.monotonic()
                         if self._stop.wait(0.2):
                             break
                         continue
@@ -394,31 +448,50 @@ class PreviewController:
                         if self._settings_epoch != epoch:
                             continue
                         buffer = stream.timeout_pop_buffer(timeout_us)
+                        # Discard queued older frames; preview must stay live even
+                        # when acquisition is faster than JPEG encoding.
+                        if buffer is not None:
+                            for _ in range(7):
+                                newer = stream.try_pop_buffer()
+                                if newer is None:
+                                    break
+                                stream.push_buffer(buffer)
+                                buffer = newer
 
                     if buffer is None:
+                        missed_frames += 1
+                        if missed_frames >= 5:
+                            applied_epoch = -1
                         continue
 
                     try:
                         frame = buffer_frame_payload(buffer)
-                        if frame is not None:
-                            data, width, height, pitch = frame
-                            jpeg = _raw_bytes_to_jpeg(
-                                data,
-                                width,
-                                height,
-                                pitch,
-                                settings.pixel_format,
-                                settings.jpeg_quality,
-                            )
-                            with self._frame_lock:
-                                self._latest_frame = jpeg
-                                self._frame_number += 1
                     finally:
                         with self._manager._lock:
                             stream.push_buffer(buffer)
+                    # Return the camera buffer before the expensive encoding.
+                    if frame is not None:
+                        data, width, height, pitch = frame
+                        statistics = {}
+                        jpeg = _raw_bytes_to_jpeg(
+                            data, width, height, pitch,
+                            settings.pixel_format, settings.jpeg_quality, statistics, self._current_statistics_rows(),
+                        )
+                        missed_frames = 0
+                        with self._frame_lock:
+                            self._latest_frame = jpeg
+                            self._latest_statistics = statistics
+                            self._frame_number += 1
+                    else:
+                        missed_frames += 1
+                        if missed_frames >= 5:
+                            applied_epoch = -1
                 except Exception:
                     if self._settings_epoch != epoch:
                         continue
+                    missed_frames += 1
+                    if missed_frames >= 5:
+                        applied_epoch = -1
 
                 elapsed = time.monotonic() - loop_start
                 wait_s = max(0.0, interval_s - elapsed)

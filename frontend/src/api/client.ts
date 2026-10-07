@@ -53,6 +53,8 @@ export const api = {
     mode?: string
     pixel_format?: string
     max_fps?: number
+    statistics_y_start?: number
+    statistics_y_end?: number
     exposure_us?: number
     gain_db?: number | null
     binning?: Binning

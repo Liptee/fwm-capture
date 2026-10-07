@@ -135,23 +135,28 @@ WebSocket: `ws://localhost:8000/ws`
 
 ### WebSocket `/ws/stream`
 
-**Client → Server:**
-```json
-{ "action": "subscribe", "quality": 80, "max_fps": 15 }
-```
+**Server → Client (binary):** JPEG-кадры, до 30 кадров/с. Передаётся последний доступный кадр.
 
-**Server → Client (binary):** JPEG-кадры
+Для управления задержкой интерфейс подключается к `/ws/stream?flow=ack`.
+Для измерений используется `/ws/stream?flow=ack&stats=1`: перед каждым JPEG
+передаётся JSON `{"type":"frame_stats","frame_number":123,"min":0,"max":65535,"bit_depth":16}`.
+Min/max вычисляются по исходному кадру до преобразования в JPEG.
+`statistics_y_start` и `statistics_y_end` в `POST /camera/preview/start` ограничивают
+измерения строками `[Y начало, Y конец)` кадра после sensor ROI и биннинга.
+Границы измерений не перезапускают захват. Метаданные включают `roi_y_start`,
+`roi_y_end` и `frame_height`. Если область выходит за кадр, min/max равны `null`.
+Без этих параметров измеряется весь кадр.
 
-**Server → Client (text):**
-```json
-{
-  "type": "frame_meta",
-  "frame_number": 1024,
-  "timestamp_ns": 123456789,
-  "width": 2048,
-  "height": 1536
-}
-```
+В интерфейсе спектральная область задаётся под Preview на «Съёмке», сохраняется
+в браузере и применяется в «Сборке» как `roi_y_start` / `roi_y_end`.
+Клиент отправляет текст `ack` после декодирования каждого JPEG; до подтверждения
+сервер не отправляет следующий кадр. Промежуточные кадры пропускаются, поэтому
+медленный клиент не накапливает очередь. Если подтверждение не приходит за 10 с,
+соединение закрывается. Подключение без `flow=ack` сохраняет обычный поток без подтверждений.
+
+Интерфейс автоматически восстанавливает соединение после обрыва или отсутствия
+кадров (5 с, с увеличением ожидания для длинной экспозиции). Настройки записи
+60/120 кадров/с не зависят от ограничения Preview.
 
 ---
 
@@ -249,7 +254,9 @@ WebSocket: `ws://localhost:8000/ws`
 
 ### POST `/hsi/build`
 
-Запуск сборки (асинхронно).
+Запуск сборки (асинхронно). Если `output_name` не задан, используется имя источника
+без расширения или суффикса `_frames`: `scan.avi` / `scan_frames` → `scan.tiff`
+(для ENVI — `scan.dat` + `scan.hdr`). Интерфейс не запрашивает имя результата.
 
 **Body:**
 ```json
@@ -257,8 +264,7 @@ WebSocket: `ws://localhost:8000/ws`
   "source_path": "data/recordings/scan_001.avi",
   "metadata_path": "data/recordings/scan_001_build_params.json",
   "data_source": "video",
-  "calibration_profile": "default",
-  "output_name": "hsi_001"
+  "calibration_profile": "default"
 }
 ```
 

@@ -19,12 +19,17 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import { BINNING_OPTIONS, DEFAULT_CAPTURE_MODE, DEFAULT_PIXEL_FORMAT, DEFAULT_ROI, PIXEL_FORMAT_OPTIONS, RECORDING_FPS_MODES } from '../constants/capture'
 import { useDebouncedValue } from '../hooks/useDebouncedValue'
+import { PreviewRange } from '../components/PreviewRange'
+import { useSpectralRows, validSpectralRows } from '../hooks/useSpectralRows'
 import { usePreviewStream } from '../hooks/usePreviewStream'
 import { api } from '../api/client'
 import type { Binning, RecordingStatus, Roi } from '../types/api'
 
 export function CapturePage() {
   const queryClient = useQueryClient()
+  const { rows: spectralRows, setRows: setSpectralRows, valid: spectralRowsValid } = useSpectralRows()
+  const debouncedSpectralRows = useDebouncedValue(spectralRows, 350)
+  const measurementRows = validSpectralRows(debouncedSpectralRows) ? debouncedSpectralRows : undefined
   const [mode, setMode] = useState<(typeof RECORDING_FPS_MODES)[number]['id']>(DEFAULT_CAPTURE_MODE)
   const [exposure, setExposure] = useState(15000)
   const [gain, setGain] = useState(20)
@@ -87,13 +92,15 @@ export function CapturePage() {
 
   const debouncedGain = useDebouncedValue(gain, 350)
 
-  const previewRef = usePreviewStream(previewEnabled, {
+  const { imgRef: previewRef, error: previewError, statistics: previewStatistics } = usePreviewStream(previewEnabled, {
     mode,
-    pixelFormat: 'mono8',
+    pixelFormat,
     exposureUs: debouncedExposure,
     gainDb: debouncedGain,
     binning,
     roi: previewRoi,
+    statisticsYStart: measurementRows?.start,
+    statisticsYEnd: measurementRows?.end,
   })
 
   const start = useMutation({
@@ -266,6 +273,7 @@ export function CapturePage() {
               <Typography variant="subtitle1" gutterBottom>
                 Превью
               </Typography>
+              {previewError && <Alert severity="warning" sx={{ mb: 1 }}>{previewError}</Alert>}
               <Box
                 sx={{
                   bgcolor: '#000',
@@ -273,6 +281,7 @@ export function CapturePage() {
                   width: '100%',
                   overflow: 'hidden',
                   lineHeight: 0,
+                  position: 'relative',
                 }}
               >
                 {isBusy ? (
@@ -288,7 +297,26 @@ export function CapturePage() {
                     style={{ width: '100%', height: 'auto', display: 'block', verticalAlign: 'top' }}
                   />
                 )}
+                {!isBusy && previewStatistics?.frame_height && measurementRows && spectralRowsValid
+                  && measurementRows.end <= previewStatistics.frame_height && (
+                  <Box aria-label="Область спектральных измерений" sx={{
+                    position: 'absolute', left: 0, right: 0,
+                    top: `${measurementRows.start / previewStatistics.frame_height * 100}%`,
+                    height: `${(measurementRows.end - measurementRows.start) / previewStatistics.frame_height * 100}%`,
+                    borderTop: '1px solid', borderBottom: '1px solid', borderColor: 'info.main',
+                    bgcolor: 'rgba(41, 182, 246, 0.12)', pointerEvents: 'none',
+                  }} />
+                )}
               </Box>
+              <Typography variant="subtitle2" sx={{ mt: 2, mb: 1 }}>Спектральная область</Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1 }}>
+                <TextField label="Y начало" type="number" value={spectralRows.start} disabled={isBusy}
+                  onChange={(e) => setSpectralRows({ ...spectralRows, start: Number(e.target.value) })} />
+                <TextField label="Y конец" type="number" value={spectralRows.end} disabled={isBusy}
+                  onChange={(e) => setSpectralRows({ ...spectralRows, end: Number(e.target.value) })} />
+              </Box>
+              {!spectralRowsValid && <Alert severity="warning">Требуется 0 ≤ Y начало &lt; Y конец.</Alert>}
+              <PreviewRange statistics={spectralRowsValid ? previewStatistics : null} bitDepth={pixelFormat === 'mono16' ? 16 : 8} />
             </CardContent>
           </Card>
         </Box>
