@@ -1,6 +1,8 @@
 import CameraAltIcon from '@mui/icons-material/CameraAlt'
 import BuildIcon from '@mui/icons-material/Build'
 import VisibilityIcon from '@mui/icons-material/Visibility'
+import TuneIcon from '@mui/icons-material/Tune'
+import Brightness3Icon from '@mui/icons-material/Brightness3'
 import LinkIcon from '@mui/icons-material/Link'
 import {
   AppBar,
@@ -18,7 +20,9 @@ import { api } from '../api/client'
 
 const tabs = [
   { path: '/connection', label: 'Подключение', icon: <LinkIcon fontSize="small" /> },
+  { path: '/calibration', label: 'Калибровка', icon: <TuneIcon fontSize="small" /> },
   { path: '/capture', label: 'Съёмка', icon: <CameraAltIcon fontSize="small" /> },
+  { path: '/dark-current', label: 'Темновые токи', icon: <Brightness3Icon fontSize="small" /> },
   { path: '/build', label: 'Сборка HSI', icon: <BuildIcon fontSize="small" /> },
   { path: '/viewer', label: 'Просмотр', icon: <VisibilityIcon fontSize="small" /> },
 ]
@@ -36,8 +40,8 @@ export function Layout() {
 
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: 'background.default' }}>
-      <AppBar position="sticky" color="transparent" elevation={0} sx={{ borderBottom: 1, borderColor: 'divider' }}>
-        <Toolbar>
+      <AppBar position="sticky" color="transparent" elevation={0} sx={{ bgcolor: 'background.default', borderBottom: 1, borderColor: 'divider' }}>
+        <Toolbar sx={{ gap: 1, flexWrap: 'wrap', py: 1 }}>
           <Typography variant="h6" sx={{ flexGrow: 1, fontWeight: 700 }}>
             HSI System
           </Typography>
@@ -47,6 +51,7 @@ export function Layout() {
           {status?.preview_active && (
             <Chip size="small" label="Preview" color="info" sx={{ mr: 1 }} />
           )}
+          {status?.dark_current_active && <Chip size="small" label="Съёмка тёмного тока" color="warning" />}
           {status?.recording_active && (
             <Chip size="small" label="Запись" color="warning" />
           )}

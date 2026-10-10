@@ -12,6 +12,8 @@ async def start_recording(request: Request, config: RecordingConfig) -> Recordin
     service = request.app.state.capture_service
     try:
         return await service.start_recording(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:

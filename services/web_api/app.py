@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,10 +14,12 @@ from tis_camera.backend import get_camera_backend
 from tis_camera.gentl_env import ensure_gentl_path
 
 from services.capture.service import CaptureService
+from services.calibration.service import CalibrationService
 from services.hsi.service import HsiBuildService
-from services.web_api.routers import camera, files, hsi, recording, ws
+from services.web_api.routers import calibration, camera, dark_current, files, hsi, recording, ws
 from shared.paths import (
     CALIBRATION_DIR,
+    DARK_CURRENT_DIR,
     DEFAULT_CALIBRATION_PROFILE,
     HSI_DIR,
     JOBS_DIR,
@@ -37,26 +40,33 @@ async def lifespan(app: FastAPI):
     app.state.capture_service = CaptureService(
         recordings_dir=RECORDINGS_DIR,
         calibration_dir=CALIBRATION_DIR,
+        dark_current_dir=DARK_CURRENT_DIR,
     )
-    hsi_backend = os.environ.get("HSI_BACKEND", "fw_monitor_hs")
-    if hsi_backend == "fw-monitor":
-        hsi_backend = "fw_monitor_hs"
+    hsi_backend = os.environ.get("HSI_BACKEND", "native")
+    if hsi_backend in {"fw-monitor", "fw_monitor_hs"}:
+        hsi_backend = "native"
     app.state.hsi_service = HsiBuildService(
         hsi_dir=HSI_DIR,
         jobs_dir=JOBS_DIR,
         backend=hsi_backend,
+        calibration_dir=CALIBRATION_DIR,
+        dark_current_dir=DARK_CURRENT_DIR,
     )
+    app.state.calibration_service = CalibrationService(PROJECT_ROOT / "calib.json", CALIBRATION_DIR)
     app.state.calibration_dir = CALIBRATION_DIR
     app.state.default_calibration_profile = DEFAULT_CALIBRATION_PROFILE
-    yield
-    await app.state.capture_service.disconnect()
-    get_camera_backend().shutdown_library()
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(app.state.capture_service.finish_dark_current)
+        await app.state.capture_service.disconnect()
+        get_camera_backend().shutdown_library()
 
 
 def create_app() -> FastAPI:
     app = FastAPI(
         title="HSI Web API",
-        version="0.2.0",
+        version="0.3.6",
         description="API управления гиперспектральной системой съёмки",
         lifespan=lifespan,
     )
@@ -74,6 +84,8 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    app.include_router(calibration.router, prefix="/api/v1/calibration", tags=["calibration"])
+    app.include_router(dark_current.router, prefix="/api/v1/dark-current", tags=["dark-current"])
     app.include_router(camera.router, prefix="/api/v1/camera", tags=["camera"])
     app.include_router(recording.router, prefix="/api/v1/recording", tags=["recording"])
     app.include_router(hsi.router, prefix="/api/v1/hsi", tags=["hsi"])
@@ -91,7 +103,7 @@ def create_app() -> FastAPI:
         @app.get("/")
         def spa_index():
             if index_html.is_file():
-                return FileResponse(index_html, media_type="text/html")
+                return FileResponse(index_html, media_type="text/html", headers={"Cache-Control": "no-store"})
             return {"detail": "Frontend not built"}
 
         if assets_dir.is_dir():
@@ -102,7 +114,7 @@ def create_app() -> FastAPI:
             if full_path.startswith("api/") or full_path.startswith("ws/"):
                 return {"detail": "Not Found"}
             if index_html.is_file():
-                return FileResponse(index_html, media_type="text/html")
+                return FileResponse(index_html, media_type="text/html", headers={"Cache-Control": "no-store"})
             return {"detail": "Frontend not built"}
 
     return app

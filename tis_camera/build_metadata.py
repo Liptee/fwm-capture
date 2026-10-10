@@ -23,6 +23,7 @@ class CaptureBuildMetadata:
     rotation_angle: float | None = None
     pitch: float = 0.3
     tangent: float = 0.0
+    spectral_sampling_rows: list[float] | None = None
 
     def to_build_params_dict(self, *, capture_settings: dict | None = None) -> dict[str, Any]:
         roi_dict = self.roi.to_fw_monitor_roi() if self.roi else None
@@ -40,6 +41,8 @@ class CaptureBuildMetadata:
             },
             "build_uav_params": None,
         }
+        if self.spectral_sampling_rows is not None:
+            payload["hyper_device_params"]["spectral_sampling_rows"] = list(self.spectral_sampling_rows)
         if capture_settings:
             payload["capture_settings"] = capture_settings
         return payload
@@ -139,6 +142,22 @@ def resolve_hsi_build_metadata(
         roi = load_roi_from_calibration(calibration_dir)
         wavelengths = load_wavelengths_from_calibration(calibration_dir)
 
+    sampling_rows = profile.get("spectral_sampling_rows")
+    if sampling_rows is not None:
+        # A resampling profile is a single calibration contract. Its band
+        # positions, enclosing ROI and wavelengths must be embedded together.
+        sampling_rows = list(sampling_rows)
+        roi_raw = profile.get("roi")
+        if roi_raw is not None:
+            roi = SensorRoi(
+                offset_x=int(roi_raw["top_left"][0]),
+                offset_y=int(roi_raw["top_left"][1]),
+                width=int(roi_raw["bottom_right"][0]) - int(roi_raw["top_left"][0]),
+                height=int(roi_raw["bottom_right"][1]) - int(roi_raw["top_left"][1]),
+            )
+        if profile.get("wavelengths") is not None:
+            wavelengths = list(profile["wavelengths"])
+
     if roi is None:
         roi = default_spectral_roi()
     if not wavelengths:
@@ -158,6 +177,7 @@ def resolve_hsi_build_metadata(
         rotation_angle=profile.get("rotation_angle"),
         pitch=float(profile.get("pitch", 0.3)),
         tangent=float(profile.get("tangent", 0.0)),
+        spectral_sampling_rows=sampling_rows,
     )
 
 

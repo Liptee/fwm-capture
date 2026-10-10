@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from shared.paths import HSI_DIR, RECORDINGS_DIR
+from tis_camera.raw_stream import read_raw_metadata
 
 router = APIRouter()
 
@@ -26,7 +27,17 @@ def list_recording_files(request: Request):
     files = []
     if recordings_dir.is_dir():
         for path in sorted(recordings_dir.iterdir()):
-            if path.suffix.lower() in {".avi", ".mp4"} or path.name.endswith("_frames"):
+            suffix = path.suffix.lower()
+            is_raw = suffix == ".raw"
+            if is_raw:
+                try:
+                    read_raw_metadata(path)
+                except (OSError, ValueError):
+                    continue
+                # The capture publishes its build parameters after closing RAW.
+                if not path.with_name(f"{path.stem}_build_params.json").is_file():
+                    continue
+            if is_raw or suffix in {".avi", ".mp4"} or path.name.endswith("_frames"):
                 files.append(
                     {
                         "name": path.name,

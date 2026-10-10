@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from pydantic import BaseModel, Field
 
 from shared.schemas.hsi import Binning, Roi
@@ -8,6 +10,7 @@ from shared.schemas.hsi import Binning, Roi
 class RecordingConfig(BaseModel):
     exposure_us: float = Field(..., gt=0)
     pixel_format: str = "mono8"
+    recording_format: Literal["raw", "avi"] = "avi"
     gain_db: float | None = Field(None, description="Manual gain in dB")
     mode: str | None = Field(
         None,
@@ -32,3 +35,6 @@ class RecordingStatus(BaseModel):
     source_data_type: str | None = None
     error: str | None = None
     started_at: str | None = None
+    capture_elapsed_s: float | None = None
+    processing_elapsed_s: float = 0.0
+    diagnostics: dict[str, Any] | None = None

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -16,7 +17,7 @@ except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore
 
 
-SourceDataType = Literal["video", "images"]
+SourceDataType = Literal["video", "images", "raw"]
 
 # Lossless codecs that preserve packed Mono16 through OpenCV VideoCapture.
 _OPENCV_PACKED_FOURCCS: tuple[str, ...] = ("FFV1", "HFYU")
@@ -33,6 +34,7 @@ class VideoCaptureResult:
     bits_per_pixel: int = 16
     codec_fourcc: str = "FFV1"
     pixel_layout: str = "packed_mono16_bgr"
+    diagnostics: dict = field(default_factory=dict)
 
 
 def raw_bytes_to_frame(
@@ -150,8 +152,11 @@ def _fourcc_from_chars(chars: str):
 
 
 def _resolve_ffmpeg() -> str | None:
-    """Locate an ffmpeg executable: system PATH first, then the static binary
-    bundled with imageio-ffmpeg (installed into the venv)."""
+    """Locate the selected encoder, system ffmpeg, or imageio's static binary."""
+    # Desktop bundles explicitly select their included static encoder.
+    bundled = os.environ.get("IMAGEIO_FFMPEG_EXE")
+    if bundled and Path(bundled).is_file():
+        return bundled
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         return ffmpeg
@@ -385,7 +390,7 @@ class Mono16VideoWriter:
         self.height = height
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = _resolve_ffmpeg()
         if ffmpeg:
             self._start_ffmpeg(ffmpeg)
         if self._ffmpeg_proc is None:

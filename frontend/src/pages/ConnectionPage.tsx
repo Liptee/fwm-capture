@@ -51,6 +51,7 @@ export function ConnectionPage() {
       <Typography variant="h5">Подключение камеры</Typography>
 
       {error && <Alert severity="error">{error}</Alert>}
+      {status?.dark_current_active && <Alert severity="info">Камера снимает тёмный ток. Перед отключением завершите или отмените съёмку на вкладке «Темновые токи».</Alert>}
 
       <Card>
         <CardContent>
@@ -97,7 +98,7 @@ export function ConnectionPage() {
             <Button
               variant="outlined"
               onClick={() => disconnect.mutate()}
-              disabled={!connected || disconnect.isPending}
+              disabled={!connected || !!status?.dark_current_active || disconnect.isPending}
             >
               Отключить
             </Button>

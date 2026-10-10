@@ -11,6 +11,7 @@ class CameraStatus(BaseModel):
     usb_speed: str | None = None
     preview_active: bool = False
     recording_active: bool = False
+    dark_current_active: bool = False
     error: str | None = None
 
 

@@ -172,6 +172,7 @@ Min/max вычисляются по исходному кадру до прео�
   "exposure_us": 10000.0,
   "frame_interval_ms": 16.67,
   "pixel_format": "mono16",
+  "recording_format": "raw",
   "gain_db": 0.0,
   "mode": null,
   "roi": { "x": 0, "y": 100, "width": 2048, "height": 200 },
@@ -185,6 +186,7 @@ Min/max вычисляются по исходному кадру до прео�
 | Поле | Описание |
 |---|---|
 | `frame_interval_ms` | Интервал между спектральными кадрами (мс) |
+| `recording_format` | `raw` или `avi`; API по умолчанию `avi`, UI выбирает `raw`. RAW не перезаписывает существующие файлы (422). |
 | `mode` | `null` — максимальное разрешение сенсора |
 | `max_duration_s` | `null` — только ручной Stop; число — автоостановка |
 | `output_name` | Имя без расширения; видео → `data/recordings/{name}.avi` |
@@ -203,6 +205,12 @@ Min/max вычисляются по исходному кадру до прео�
 Файлы после завершения:
 - `data/recordings/scan_001.avi` (или каталог `scan_001_frames/` при fallback PNG)
 - `data/recordings/scan_001_build_params.json` — совместим с `fw-monitor load_build_metadata()`
+
+Для `raw` создаются `<name>.raw`, `<name>.raw.json`, `<name>.raw.frames` и `<name>_build_params.json`; `source_data_type` равен `raw`. Переносите их вместе. Новый reader поддерживает TISRAW v2; старый CLI TISRAW v1 несовместим. `/files/recordings` и список записей показывают RAW после успешного закрытия и сохранения build metadata. Незавершённые/повреждённые RAW исключаются.
+
+В ответах Start/Stop/GET добавлены `capture_elapsed_s`, `processing_elapsed_s`, `diagnostics`. После завершения `elapsed_s`/`duration_s` фиксируются. `diagnostics` включает `camera_fps` (интервал доставки на хост), `writer_fps` (кадры / acquisition до последнего write), `device_fps` (интервал доставленных timestamp), `actual_fps` (readback, не измеренная доставка), `delivered_frames`, `written_frames`, `io_queue_depth`/`io_queue_peak`/`queue_capacity`, `dropped_frames` (наблюдаемый минимум), `frame_number_gaps`, `io_dropped_frames`, `write_ms_avg`/`write_ms_p95`/`write_ms_max`, `actual_format`/`actual_codec`/`pixel_layout`, `drain_elapsed_s`, `close_elapsed_s`, `stream_statistics` и `warnings`. Неподдерживаемые значения — `null`; p95 ограничен последними 512 write. Объяснение счётчиков: [CAMERA_PERFORMANCE.md](CAMERA_PERFORMANCE.md).
+
+Диагностика сохраняется в `capture_settings.diagnostics` build metadata. Необратимая ошибка IO/переполнение останавливает захват и оставляет RAW незавершённым. Status `processing` включает дозапись очереди, закрытие и восстановление камеры; status `completed` выдаётся после этого.
 
 ### POST `/recording/{recording_id}/stop`
 
@@ -251,6 +259,41 @@ Min/max вычисляются по исходному кадру до прео�
 ### GET `/hsi/calibration`
 
 Текущая калибровка (ROI, wavelengths).
+
+### Управление профилями и эталонами
+
+| Метод и путь | Результат |
+|---|---|
+| PATCH `/calibration/profiles/{profile_id}` | Body `{ "name": "Новое название" }`; 200 — профиль с прежним ID и новой `display_name` |
+| DELETE `/calibration/profiles/{profile_id}` | 204; `default` удалить нельзя (422), активная запись или сборка блокируют удаление (409) |
+| GET `/calibration/references` | 200 — `{ "revision": "...", "objects": [...] }` |
+| PATCH `/calibration/references?object_id=...` | Body `{ "name": "Новое название" }`; 200 — обновлённый каталог |
+| DELETE `/calibration/references?object_id=...` | 200 — обновлённый каталог, включая пустой список |
+
+Для эталонов ID передаётся как URL-encoded query-параметр; это сохраняет произвольные ID из JSON, включая `.` и `..`. Совместимые path-варианты `/calibration/references/{object_id}` также доступны. Названия профилей — от 1 до 120 символов без путей/управляющих символов, эталонов — от 1 до 200 без управляющих символов; внешние пробелы удаляются. Неизвестный ID возвращает 404; ошибка названия или файлов — 422. Удаление профиля не затрагивает записи и кубы. Удаление эталона исключает его текущие измерения; сохранённые калибровки используют независимые копии спектров.
+
+### POST `/calibration/solve`
+
+Body: `measurement_ids`, `minimum_nm`, `maximum_nm`, `channels`, `direction`
+(`auto` / `increasing` / `decreasing`), `model` (`auto` / `linear`, по умолчанию `auto`),
+`use_derivative` (boolean, по умолчанию `true`). Новые поля необязательны.
+
+В режиме `auto` сравниваются линейная, квадратичная и кубическая монотонные
+модели λ(Y). Кривизна принимается только при нескольких спектральных особенностях
+и заметном улучшении совпадения. Яркость и фон нормализуются отдельно для каждого
+объекта. Критерий объединяет ошибку нормализованного сигнала и относительную ошибку
+мягко сглаженных первых производных в исходных строках сенсора (вес 0.15).
+Новые зависимости не требуются.
+
+Результат включает `model`, `mapping.degree`, полиномиальные коэффициенты,
+`fit_objective`, `model_candidates` и безразмерную `derivative_rmse`.
+Графики содержат `reference_derivative` и `measured_derivative` в 1/нм на фактической
+оси `wavelengths_nm`; при `use_derivative=false` массивы пустые, RMSE — null.
+Выходные `wavelengths_nm` равномерны в запрошенном диапазоне; дробные
+`spectral_sampling_rows` могут быть неравномерными и строго монотонны в выбранном
+направлении. Профили, метаданные записи и сборка HSI используют эту явную сетку.
+Нелинейный результат по двум особенностям помечается `estimated=true`: более сложная
+форма шкалы не проверена. Сохранённые ранее профили автоматически не пересчитываются.
 
 ### POST `/hsi/build`
 
@@ -415,3 +458,63 @@ Min/max вычисляются по исходному кадру до прео�
 Автогенерация: `http://localhost:8000/docs` (Swagger UI) после запуска FastAPI.
 
 Pydantic-модели — в `shared/schemas/`.
+
+## Темновые токи
+
+`POST /api/v1/dark-current/plan` проверяет диапазоны и возможности подключённой
+камеры, возвращая `configurations`, `frames`, `estimated_seconds`,
+`estimated_bytes`, `exposures_us` и `gains_db`. Съёмка при планировании не запускается.
+
+`POST /api/v1/dark-current/jobs` принимает тот же запрос и возвращает HTTP 202
+с состоянием фонового сбора:
+
+```json
+{
+  "name": "Основной профиль",
+  "mode": "2048x1536@60",
+  "exposure_min_us": 1000,
+  "exposure_max_us": 100000,
+  "exposure_points": 9,
+  "gain_min_db": 0,
+  "gain_max_db": 20,
+  "gain_points": 5,
+  "frame_count": 16,
+  "pixel_formats": ["mono8", "mono16"],
+  "binnings": [
+    {"horizontal": 1, "vertical": 1},
+    {"horizontal": 2, "vertical": 2}
+  ],
+  "roi": null
+}
+```
+
+Сетка экспозиции логарифмическая, Gain — линейная. Число точек каждой оси: 1–65,
+при одной точке границы должны совпадать. Усредняются 2–128 кадров на конфигурацию.
+Повторяющиеся глубины и биннинги запрещены; максимум 2048 конфигураций в запросе.
+Реальный допустимый диапазон определяется камерой. До запуска проверяются
+допустимый объём профиля и доступное место на диске.
+
+`GET /api/v1/dark-current/jobs/active` возвращает `{ "job": null }` или активную
+задачу. `GET /api/v1/dark-current/jobs/{job_id}` возвращает прогресс, число
+завершённых конфигураций, `elapsed_seconds`, оценку `remaining_seconds`, текущую
+конфигурацию, предупреждения и ошибку. Статусы: `running`, `cancelling`,
+`completed`, `cancelled`, `failed`. `POST /jobs/{job_id}/cancel` запрашивает отмену;
+профиль доступен только после успешного завершения. `profile_id` связывает
+завершённую задачу с сохранённым профилем.
+
+`GET /api/v1/dark-current/profiles` возвращает `{ "profiles": [...] }`.
+`PATCH /profiles/{profile_id}` с `{ "name": "Новое название" }` переименовывает
+профиль; `DELETE /profiles/{profile_id}` удаляет его (HTTP 204).
+
+В `POST /api/v1/hsi/build` поле `dark_current_profile` задаёт ID профиля и
+взаимоисключается с `dark_current_path`. Параметры записи выбирают точную карту
+или интерполяцию соседних карт внутри измеренного диапазона. Профиль требует
+совпадения камеры, режима/FPS, глубины сигнала, биннинга и ROI. Неполные сведения
+о записи и выход за диапазон вызывают ошибку сборки. Метаданные результата
+содержат происхождение коррекции в `dark_current`.
+
+`CameraStatus.dark_current_active` сообщает занятость камеры сбором темновых
+токов. Изменение настроек, подключение/отключение, Preview, запись и измерение
+спектральной калибровки во время сбора возвращают конфликт HTTP 409.
+
+Подробности и температурные ограничения: [DARK_CURRENT.md](DARK_CURRENT.md).

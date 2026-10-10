@@ -298,6 +298,7 @@ class AravisSession:
         on_frame: Callable[[int], None] | None = None,
         camera_lock=None,
         on_stage: Callable[[str], None] | None = None,
+        on_diagnostics: Callable[[dict], None] | None = None,
     ):
         from .aravis_capture import run_scan_capture
         from .scan_settings import ScanCaptureSettings
@@ -316,6 +317,8 @@ class AravisSession:
             on_frame,
             camera_lock=camera_lock,
             on_stage=on_stage,
+            on_diagnostics=on_diagnostics,
+            camera_serial=getattr(self.connected, "serial", None),
         )
 
     def close(self) -> None:

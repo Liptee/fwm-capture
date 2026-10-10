@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from shared.schemas.hsi import Binning, Roi
 from shared.schemas.camera import CameraStatus
+from services.dark_current.acquisition import DarkCurrentBusyError
 
 
 
@@ -81,6 +82,10 @@ async def camera_connect(request: Request, body: ConnectRequest | None = None) -
 
         return await service.connect(serial=serial)
 
+    except DarkCurrentBusyError as exc:
+
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     except Exception as exc:
 
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -95,7 +100,10 @@ async def camera_disconnect(request: Request) -> dict:
 
     service = request.app.state.capture_service
 
-    await service.disconnect()
+    try:
+        await service.disconnect()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return {"connected": False}
 
@@ -189,7 +197,9 @@ async def preview_stop(request: Request):
 
     service = request.app.state.capture_service
 
-    await service.stop_preview()
+    try:
+        await service.stop_preview()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return {"preview_active": False}
-

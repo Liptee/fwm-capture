@@ -1,4 +1,12 @@
 import type {
+  CalibrationDirectionChoice,
+  CalibrationModelChoice,
+  CalibrationMeasurement,
+  CalibrationProfile,
+  CalibrationReferenceCatalog,
+  CalibrationReferenceImportResult,
+  CalibrationRegion,
+  CalibrationResult,
   BuildJobStatus,
   BuildParams,
   Binning,
@@ -6,6 +14,10 @@ import type {
   CameraStatus,
   CaptureMode,
   FileEntry,
+  DarkCurrentRequest,
+  DarkCurrentPlan,
+  DarkCurrentJob,
+  DarkCurrentProfile,
   HsiInfo,
   RecordingConfig,
   RecordingStatus,
@@ -78,7 +90,48 @@ export const api = {
   listRecordings: () =>
     request<{ recordings: Array<Record<string, string | null>> }>('/recording/'),
 
-  getCalibration: () => request<{ profiles: Array<{ name: string }> }>('/hsi/calibration'),
+  getCalibration: () => request<{ profiles: CalibrationProfile[] }>('/hsi/calibration'),
+  getCalibrationReferences: () => request<CalibrationReferenceCatalog>('/calibration/references'),
+  renameCalibrationReference: (id: string, name: string) => request<CalibrationReferenceCatalog>(`/calibration/references?object_id=${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: JSON.stringify({ name }),
+  }),
+  deleteCalibrationReference: (id: string) => request<CalibrationReferenceCatalog>(`/calibration/references?object_id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  renameCalibrationProfile: (id: string, name: string) => request<CalibrationProfile>(`/calibration/profiles/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: JSON.stringify({ name }),
+  }),
+  deleteCalibrationProfile: (id: string) => request<void>(`/calibration/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importCalibrationReferences: (file: File) => request<CalibrationReferenceImportResult>(`/calibration/references/import?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST', body: file,
+  }),
+  measureCalibration: (objectId: string, region: CalibrationRegion, expectedSettings: {
+    mode: string; pixel_format: string; exposure_us: number; gain_db: number;
+    binning: Binning; roi: Roi | null; frame_width: number; frame_height: number;
+  }) =>
+    request<CalibrationMeasurement>('/calibration/measurements', {
+      method: 'POST', body: JSON.stringify({ object_id: objectId, region, frame_count: 8, expected_settings: expectedSettings }),
+    }),
+  removeCalibrationMeasurement: (id: string) => request<void>(`/calibration/measurements/${id}`, { method: 'DELETE' }),
+  solveCalibration: (ids: string[], minimum: number, maximum: number, channels: number, direction: CalibrationDirectionChoice = 'auto', model: CalibrationModelChoice = 'auto', useDerivative = true) =>
+    request<CalibrationResult>('/calibration/solve', {
+      method: 'POST', body: JSON.stringify({ measurement_ids: ids, minimum_nm: minimum, maximum_nm: maximum, channels, direction, model, use_derivative: useDerivative }),
+    }),
+  saveCalibration: (name: string, resultId: string) => request<CalibrationProfile>('/calibration/profiles', {
+    method: 'POST', body: JSON.stringify({ name, result_id: resultId }),
+  }),
+  planDarkCurrent: (body: DarkCurrentRequest) => request<DarkCurrentPlan>('/dark-current/plan', {
+    method: 'POST', body: JSON.stringify(body),
+  }),
+  startDarkCurrent: (body: DarkCurrentRequest) => request<DarkCurrentJob>('/dark-current/jobs', {
+    method: 'POST', body: JSON.stringify(body),
+  }),
+  getActiveDarkCurrent: () => request<{ job: DarkCurrentJob | null }>('/dark-current/jobs/active'),
+  getDarkCurrentJob: (id: string) => request<DarkCurrentJob>(`/dark-current/jobs/${encodeURIComponent(id)}`),
+  cancelDarkCurrent: (id: string) => request<DarkCurrentJob>(`/dark-current/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  listDarkCurrentProfiles: () => request<{ profiles: DarkCurrentProfile[] }>('/dark-current/profiles'),
+  renameDarkCurrentProfile: (id: string, name: string) => request<DarkCurrentProfile>(`/dark-current/profiles/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: JSON.stringify({ name }),
+  }),
+  deleteDarkCurrentProfile: (id: string) => request<void>(`/dark-current/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   startBuild: (params: BuildParams) =>
     request<{ job_id: string; status: string }>('/hsi/build', {
       method: 'POST',

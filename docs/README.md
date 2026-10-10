@@ -14,7 +14,8 @@
 | [SERVICES.md](./SERVICES.md) | Детальное описание сервисов съёмки и сборки HSI |
 | [FRONTEND.md](./FRONTEND.md) | Вкладки UI, состояния, взаимодействие с API |
 | [DATA_MODELS.md](./DATA_MODELS.md) | Форматы файлов, хранение, калибровка |
-| [INTEGRATION_HSI.md](./INTEGRATION_HSI.md) | Интеграция с `build_csi` / `HSIBuilder` |
+| [INTEGRATION_HSI.md](./INTEGRATION_HSI.md) | Локальная сборка HSI и совместимость форматов |
+| [CAMERA_PERFORMANCE.md](./CAMERA_PERFORMANCE.md) | Аудит скорости записи, случай Windows 9 FPS и варианты оптимизации |
 | [DEPLOYMENT.md](./DEPLOYMENT.md) | Развёртывание, зависимости, платформы |
 | [ROADMAP.md](./ROADMAP.md) | Этапы реализации и будущие расширения |
 
@@ -25,7 +26,7 @@
 | Camera `tis_camera/` | IC4 (Windows/Linux) + Aravis (macOS) |
 | Web API + React UI | Implemented |
 | Capture (preview, recording) | Implemented |
-| HSI build (`fw_monitor_hs`) | Implemented |
+| HSI build (local engine) | Implemented |
 
 ## Quick start
 

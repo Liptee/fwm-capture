@@ -34,6 +34,9 @@ class _ActiveRecording:
     metadata_path: str | None = None
     source_data_type: str | None = None
     error: str | None = None
+    processing_started_at: float | None = None
+    finished_at: float | None = None
+    diagnostics: dict | None = None
 
 
 class RecordingController:
@@ -58,10 +61,31 @@ class RecordingController:
             if not self._manager.is_connected:
                 raise RuntimeError("Camera is not connected")
 
+            from services.calibration.geometry import profile_path, read_profile
+
+            selected_dir = self._calibration_dir / "default"
+            if config.calibration_profile != "default" or selected_dir.exists():
+                selected_dir = profile_path(self._calibration_dir, config.calibration_profile)
+            profile = read_profile(selected_dir)
+            if profile is not None:
+                expected_serial = profile["result"].get("camera_serial")
+                if expected_serial and self._manager.get_status().serial != expected_serial:
+                    raise ValueError("Этот профиль рассчитан для другой камеры")
+                if config.frame_orientation != "h":
+                    raise ValueError("Калибровка по строкам Y требует горизонтальной ориентации")
+
             recording_id = f"rec_{uuid.uuid4().hex[:12]}"
             stem = config.output_name or recording_id
-            output_path = self._recordings_dir / f"{stem}.avi"
+            if (stem in {".", ".."} or any(char in stem for char in '/\\')
+                    or any(ord(char) < 32 for char in stem)):
+                raise ValueError("Имя записи не должно содержать путь или управляющие символы")
+            suffix = ".raw" if config.recording_format == "raw" else ".avi"
+            output_path = self._recordings_dir / f"{stem}{suffix}"
             self._recordings_dir.mkdir(parents=True, exist_ok=True)
+            if config.recording_format == "raw" and any(path.exists() or path.is_symlink() for path in (
+                    output_path, output_path.with_suffix('.raw.json'), output_path.with_suffix('.raw.frames'),
+                    output_path.with_name(f'{stem}_build_params.json'))):
+                raise ValueError("Запись с таким именем уже существует. Укажите другое имя.")
 
             active = _ActiveRecording(
                 recording_id=recording_id,
@@ -100,6 +124,17 @@ class RecordingController:
                 return None
             return self._to_status(self._active)
 
+    def finish(self) -> None:
+        """Stop and fully finalize the current operation before desktop exit."""
+        with self._lock:
+            active = self._active
+            if active is None:
+                return
+            active.stop_event.set()
+            thread = active.thread
+        if thread is not None:
+            thread.join()
+
     def _require_active(self, recording_id: str) -> _ActiveRecording:
         if self._active is None or self._active.recording_id != recording_id:
             raise KeyError(recording_id)
@@ -129,6 +164,7 @@ class RecordingController:
             roi=roi,
             max_duration_s=config.max_duration_s,
             frame_orientation=config.frame_orientation,
+            recording_format=config.recording_format,
         )
 
         def on_frame(count: int) -> None:
@@ -139,6 +175,12 @@ class RecordingController:
             with self._lock:
                 if active.status == "recording":
                     active.status = stage
+                    if stage == "processing":
+                        active.processing_started_at = time.monotonic()
+
+        def on_diagnostics(snapshot: dict) -> None:
+            with self._lock:
+                active.diagnostics = snapshot
 
         try:
             with self._manager._lock:
@@ -156,24 +198,39 @@ class RecordingController:
                 on_frame=on_frame,
                 camera_lock=self._manager._lock,
                 on_stage=on_stage,
+                on_diagnostics=on_diagnostics,
             )
             with self._lock:
-                active.status = "completed"
+                active.status = "processing"
                 active.frame_count = max(active.frame_count, video_result.frame_count)
                 active.file_path = str(video_result.path)
                 active.metadata_path = str(meta_path)
                 active.source_data_type = video_result.source_data_type
+                active.diagnostics = video_result.diagnostics or active.diagnostics
         except Exception as exc:
             with self._lock:
                 active.status = "failed"
                 active.error = str(exc)
         finally:
-            with self._manager._lock:
-                self._manager._recover_session_unlocked()
+            try:
+                with self._manager._lock:
+                    self._manager._recover_session_unlocked()
+            except Exception as exc:
+                with self._lock:
+                    active.error = active.error or f"Не удалось восстановить камеру: {exc}"
+                    active.status = "failed"
+            finally:
+                with self._lock:
+                    active.finished_at = time.monotonic()
+                    if active.status != "failed":
+                        active.status = "completed"
 
     def _to_status(self, active: _ActiveRecording) -> RecordingStatus:
-        elapsed = time.monotonic() - active.started_at
+        current = active.finished_at if active.finished_at is not None else time.monotonic()
+        elapsed = current - active.started_at
         duration = elapsed if active.status in {"completed", "failed"} else None
+        processing = max(0.0, current - active.processing_started_at) if active.processing_started_at else 0.0
+        capture = (active.diagnostics or {}).get('capture_elapsed_s')
         return RecordingStatus(
             recording_id=active.recording_id,
             status=active.status,
@@ -185,4 +242,7 @@ class RecordingController:
             source_data_type=active.source_data_type,
             error=active.error,
             started_at=active.started_at_utc,
+            capture_elapsed_s=capture,
+            processing_elapsed_s=processing,
+            diagnostics=active.diagnostics,
         )
