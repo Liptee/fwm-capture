@@ -65,6 +65,29 @@ def test_preview_aliases_and_actual_fps_diagnostics(tmp_path):
     assert np.all(native == 2.125)
 
 
+def test_configured_frame_rate_survives_restart_without_changing_requested_mode(tmp_path):
+    store = DarkCurrentStore(tmp_path)
+    profile_id = store.create("Cadence", "serial-123", "Camera", {})
+    settings = _settings(mode="4x3@60", frame_rate=40.)
+    store.add_entry(profile_id, np.full((3, 4), 2.125, np.float32), settings, 8)
+    store.complete(profile_id, [])
+    store = DarkCurrentStore(tmp_path)
+    entry = store.list_profiles()[0]["entries"][0]
+    assert entry["frame_rate"] == 40
+    assert entry["settings"]["mode"] == "4x3@60"
+    native, _ = store.lookup(profile_id, _settings(mode="4x3@60"))
+    assert np.all(native == 2.125)
+
+
+@pytest.mark.parametrize("rate", [True, 0, -1, float("inf"), float("nan"), "40"])
+def test_invalid_configured_frame_rate_rejected_before_saving(tmp_path, rate):
+    store = DarkCurrentStore(tmp_path)
+    profile_id = store.create("Cadence", "serial-123", "Camera", {})
+    with pytest.raises(ValueError, match="частота кадров"):
+        store.add_entry(profile_id, np.zeros((3, 4), np.float32), _settings(frame_rate=rate), 8)
+    assert not list(tmp_path.rglob("*.npz"))
+
+
 @pytest.mark.parametrize("updates", [
     {"camera_serial": "another"}, {"mode": "4x3@15"}, {"mode": "8x6@10"},
     {"binning": {"horizontal": 2, "vertical": 1}},
@@ -243,3 +266,16 @@ def test_name_limit_and_uncompressed_grid_bound_before_publication(tmp_path, mon
     assert (tmp_path / f".staging-{profile_id}" / "profile.json").read_bytes() == before
     with pytest.raises(ValueError):
         store.create("Я" * 201, "serial-123", "Camera", {})
+
+
+def test_parameter_ranges_match_geometry_without_including_other_modes(tmp_path):
+    store = DarkCurrentStore(tmp_path)
+    profile = store.create('Ranges', 'serial-123', 'Camera', {})
+    for exposure, gain, mode in [(100, 0, '4x3@10'), (300, 4, '4x3@10'), (900, 20, '4x3@40')]:
+        store.add_entry(profile, np.zeros((3, 4), np.float32), _settings(exposure=exposure, gain=gain, mode=mode), 8)
+    store.complete(profile, [])
+    assert store.parameter_ranges(profile, _settings(exposure=1, gain=99)) == dict(exposure_us=[100, 300], gain_db=[0, 4])
+    with pytest.raises(ValueError):
+        store.parameter_ranges(profile, _settings(camera_serial='other'))
+    with pytest.raises(ValueError):
+        store.parameter_ranges(profile, _settings(mode='4x3@60'))

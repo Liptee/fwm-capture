@@ -420,13 +420,42 @@ def check_dark_current_profile(root: Path) -> dict:
             "decreasing_nonuniform_rows": True, "pixels_exact": True, "output_formats": ["tiff", "envi"]}
 
 
+
+def check_avi_zyfon_pipeline(root: Path) -> dict:
+    import numpy as np
+    from tis_camera.avi import TimestampedAviWriter
+    from tis_camera.video_writer import create_scan_video_writer
+    from services.hsi.builder import BuilderParams, build_cube
+
+    checks = {}
+    for bits in (8, 16):
+        path = root / f"zyfon_mono{bits}.avi"
+        writer = TimestampedAviWriter(create_scan_video_writer(path, 64, 32, 25,
+            pixel_format=f"mono{bits}"), path)
+        dtype = np.uint8 if bits == 8 else np.uint16
+        for i in range(4):
+            frame = np.full((32, 64), (i + 1) * (40 if bits == 8 else 10000), dtype=dtype)
+            writer.write_frame_raw(frame.tobytes(), 64, 32, 64 * (bits // 8),
+                frame_number=i + 1, captured_at_ns=(i + 1) * 100)
+        result = writer.close()
+        settings = dict(bits_per_pixel=bits, pixel_layout=result.pixel_layout, frame_count=4,
+                        zifon_scan={}, motion_interval_ns=dict(start=200, end=300))
+        cube = build_cube(path, "video", BuilderParams(capture_settings=settings))
+        assert cube.data.shape == (2, 64, 32) and cube.data.dtype == dtype
+        expected = [80, 120] if bits == 8 else [20000, 30000]
+        for frame, value in zip(cube.data, expected):
+            assert np.abs(frame.astype(int) - value).max() <= (8 if bits == 8 else 0)
+        checks[f"mono{bits}"] = {"codec": result.codec_fourcc, "kept_frames": 2, "recorded_frames": 4}
+    return checks
+
+
 def run_self_test(report_path: Path) -> int:
     report = {"ok": False, "executable": sys.executable, "platform": sys.platform, "checks": {}}
     server = None
     try:
         import numpy as np
         import cv2
-        from tis_camera.video_writer import Mono16VideoWriter, _resolve_ffmpeg
+        from tis_camera.video_writer import Gray8VideoWriter, Mono16VideoWriter, _resolve_ffmpeg
         from services.hsi.service import HSIBuilderAdapter
         from services.hsi.viewer import load_hsi_cube, band_to_png, synthesize_rgb_png
         from shared.schemas.hsi import BuildParams, RgbSynthesisRequest
@@ -483,6 +512,28 @@ def run_self_test(report_path: Path) -> int:
             decoded = packed[:, :, 1].astype(np.uint16) | (packed[:, :, 2].astype(np.uint16) << 8)
             assert np.array_equal(decoded, expected), "Mono16 pixels changed"
             report["checks"]["mono16_lossless_video"] = True
+            h264_video = root / "mono8_h264.avi"
+            writer = Gray8VideoWriter(h264_video, width=63, height=31, fps=12.5)
+            expected8 = np.tile(np.linspace(0, 255, 63).astype(np.uint8), (31, 1))
+            for _ in range(3):
+                writer.write_frame_array(expected8)
+            result = writer.close()
+            assert result.codec_fourcc == "H264" and result.bits_per_pixel == 8
+            capture = cv2.VideoCapture(str(h264_video))
+            try:
+                codec = int(capture.get(cv2.CAP_PROP_FOURCC))
+                assert codec.to_bytes(4, "little").upper() == b"H264"
+                for _ in range(3):
+                    ok, frame8 = capture.read()
+                    assert ok, "H.264 video decode failed"
+                    gray8 = cv2.cvtColor(frame8, cv2.COLOR_BGR2GRAY)
+                    assert gray8.shape == expected8.shape, "H.264 changed ROI dimensions"
+                    assert np.abs(gray8.astype(int) - expected8.astype(int)).max() <= 8, "H.264 signal changed excessively"
+                assert not capture.read()[0], "H.264 changed frame count"
+            finally:
+                capture.release()
+            report["checks"]["mono8_h264_video"] = {"codec": "H264", "shape": [31, 63], "frames": 3}
+            report["checks"]["avi_zyfon_timestamps"] = check_avi_zyfon_pipeline(root)
             report["checks"]["calibration_profile_mono16_build"] = check_calibration_pipeline(root, resource_root() / "calib.json")
             report["checks"].update(check_raw_pipeline(root))
             report["checks"]["nonlinear_derivative_profile_raw_build"] = check_nonlinear_calibration(root)

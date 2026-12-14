@@ -209,7 +209,11 @@ def _image_frames(path: Path) -> Iterator[tuple[np.ndarray, str]]:
 
 
 def _video_frames(path: Path, settings: dict[str, Any]) -> Iterator[tuple[np.ndarray, str]]:
-    for filename in _source_files(path, {".avi", ".mp4"}):
+    interval = _motion_interval(settings)
+    for filename in _source_files(path, {".avi", ".mp4", ".mkv"}):
+        if filename.suffix.lower() == ".mkv":
+            yield from _mkv_frames(filename, settings)
+            continue
         capture = cv2.VideoCapture(str(filename))
         if not capture.isOpened():
             capture.release()
@@ -217,7 +221,16 @@ def _video_frames(path: Path, settings: dict[str, Any]) -> Iterator[tuple[np.nda
         fourcc = int(capture.get(cv2.CAP_PROP_FOURCC))
         codec = "".join(chr((fourcc >> (8 * index)) & 255) for index in range(4))
         index = 0
+        timestamps = None
         try:
+            if interval is not None:
+                from tis_camera.avi import avi_frame_metadata_path
+                from tis_camera.raw_stream import FRAME_DESCRIPTION, _MISSING
+
+                try:
+                    timestamps = avi_frame_metadata_path(filename).open("rb")
+                except FileNotFoundError as exc:
+                    raise ValueError("Рядом с AVI Zyfon нужен файл .avi.frames с метками кадров.") from exc
             while True:
                 ok, frame = capture.read()
                 if not ok:
@@ -234,18 +247,73 @@ def _video_frames(path: Path, settings: dict[str, Any]) -> Iterator[tuple[np.nda
                         packed = codec.upper() in {"FFV1", "HFYU"} and np.all(frame[:, :, 0] == 0)
                     frame = unpack_mono16_from_bgr(frame) if packed else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 index += 1
+                if timestamps is not None:
+                    record = timestamps.read(FRAME_DESCRIPTION.size)
+                    if len(record) != FRAME_DESCRIPTION.size:
+                        raise ValueError("Для AVI Zyfon отсутствуют временные метки кадров.")
+                    _, _, captured_at = FRAME_DESCRIPTION.unpack(record)
+                    if captured_at == _MISSING:
+                        raise ValueError("Для AVI Zyfon отсутствуют временные метки кадров.")
+                    if not interval["start"] <= captured_at <= interval["end"]:
+                        continue
                 yield frame, f"{filename}, frame {index}"
+            if timestamps is not None:
+                if timestamps.read(1):
+                    raise ValueError("Число кадров AVI Zyfon не совпадает с числом меток.")
+                expected_count = settings.get("frame_count")
+                if expected_count is not None and index != expected_count:
+                    raise ValueError(f"Декодировано {index} кадров AVI, в метаданных указано {expected_count}: {filename}")
         finally:
             capture.release()
+            if timestamps is not None:
+                timestamps.close()
         if index == 0:
             raise ValueError(f"Source video contains no readable frames: {filename}")
+
+
+def _motion_interval(settings: dict[str, Any]) -> dict[str, int] | None:
+    interval = settings.get("motion_interval_ns")
+    if "zifon_scan" in settings and interval is None:
+        raise ValueError("В этой записи Zyfon нет подтверждённого интервала движения для сборки ГСИ.")
+    if interval is not None:
+        if (not isinstance(interval, dict) or any(type(interval.get(key)) is not int for key in ("start", "end"))
+                or not 0 <= interval["start"] < interval["end"]):
+            raise ValueError("Некорректный временной интервал движения Zyfon.")
+    return interval
+
+
+def _mkv_frames(path: Path, settings: dict[str, Any]) -> Iterator[tuple[np.ndarray, str]]:
+    from tis_camera.mkv import iter_mkv_frames
+
+    interval = _motion_interval(settings)
+    bits = settings.get("bits_per_pixel")
+    count = 0
+    frames = iter_mkv_frames(path, with_timestamps=interval is not None)
+    try:
+        for count, (frame, captured_at) in enumerate(frames, start=1):
+            if bits is not None and frame.dtype.itemsize * 8 != bits:
+                raise ValueError(f"Глубина сигнала MKV отличается от метаданных записи: {path}")
+            if interval is None or interval["start"] <= captured_at <= interval["end"]:
+                yield frame, f"{path}, frame {count}"
+    finally:
+        frames.close()
+    expected_count = settings.get("frame_count")
+    if expected_count is not None and count != expected_count:
+        raise ValueError(f"Декодировано {count} кадров MKV, в метаданных указано {expected_count}: {path}")
 
 
 def _raw_frames(path: Path, settings: dict[str, Any]) -> Iterator[tuple[np.ndarray, str]]:
     from tis_camera.raw_stream import iter_raw_frames
 
+    interval = _motion_interval(settings)
     for filename in _source_files(path, {".raw"}):
         for frame, description in iter_raw_frames(filename):
+            if interval is not None:
+                captured = description.get("captured_at_ns")
+                if captured is None:
+                    raise ValueError("Нет временных меток кадров для синхронной записи Zyfon.")
+                if not interval["start"] <= captured <= interval["end"]:
+                    continue
             expected_bits = settings.get("bits_per_pixel")
             actual_bits = frame.dtype.itemsize * 8
             if expected_bits is not None and expected_bits != actual_bits:

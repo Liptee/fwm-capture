@@ -17,7 +17,7 @@ if sys.version_info[:2] != (3, 10):
     raise RuntimeError("CSBS Windows packaging requires CPython 3.10")
 
 root = Path(SPECPATH).parent
-version = os.environ.get("CSBS_WINDOWS_VERSION", "0.3.6")
+version = os.environ.get("CSBS_WINDOWS_VERSION", "0.3.21")
 if not re.fullmatch(r"\d+\.\d+\.\d+", version):
     raise RuntimeError("CSBS_WINDOWS_VERSION must contain three numeric version components")
 version_tuple = tuple(map(int, version.split("."))) + (0,)
@@ -30,6 +30,8 @@ def x64_resource(source):
 
 datas = [(str(root / "frontend" / "dist"), "frontend/dist"),
          (str(root / "data" / "calibration" / "default"), "data/calibration/default"),
+         (str(root / "data" / "calibration" / "default_1x1"), "data/calibration/default_1x1"),
+         (str(root / "data" / "calibration" / "default_2x2"), "data/calibration/default_2x2"),
          (str(root / "calib.json"), ".")]
 datas += [item for item in collect_data_files("webview", subdir="lib") if x64_resource(item[0])]
 # The IC4 wheel includes its SDK EULA. It does not include the separately installed GenTL driver.
@@ -41,7 +43,8 @@ for package in ("imagingcontrol4", "webview", "pythonnet", "clr_loader"):
 a = Analysis(
     [str(root / "desktop" / "main.py")], pathex=[str(root)],
     binaries=binaries, datas=datas,
-    hiddenimports=["imagingcontrol4", "clr", "pythonnet", "clr_loader",
+    hiddenimports=["serial.tools.list_ports", "serial.tools.list_ports_windows", "serial.serialwin32",
+                   "imagingcontrol4", "clr", "pythonnet", "clr_loader",
                    "webview.platforms.winforms", "webview.platforms.edgechromium",
                    "uvicorn.logging", "uvicorn.loops.asyncio", "uvicorn.protocols.http.h11_impl",
                    "uvicorn.protocols.websockets.websockets_impl", "uvicorn.lifespan.on"],

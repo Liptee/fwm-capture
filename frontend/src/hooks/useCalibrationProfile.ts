@@ -3,6 +3,7 @@ import type { CalibrationResult } from '../types/api'
 
 const KEY = 'csbs-calibration-profile'
 const EVENT = 'csbs-calibration-profile-changed'
+const DEFAULTS_VERSION_KEY = 'csbs-calibration-defaults-v1'
 
 export function forgetCalibrationProfile(profileId: string) {
   try {
@@ -11,7 +12,7 @@ export function forgetCalibrationProfile(profileId: string) {
   window.dispatchEvent(new CustomEvent(EVENT, { detail: { removed: profileId } }))
 }
 
-export function calibrationDirectionCaption(result?: CalibrationResult | null): string | null {
+export function calibrationDirectionCaption(result?: Pick<CalibrationResult, 'spectral_sampling_rows' | 'wavelengths_nm'> | null): string | null {
   const rows = result?.spectral_sampling_rows, wavelengths = result?.wavelengths_nm
   if (!rows || !wavelengths || rows.length < 2 || wavelengths.length !== rows.length) return null
   const firstRow = rows[0], lastRow = rows.at(-1)!, firstNm = wavelengths[0], lastNm = wavelengths.at(-1)!
@@ -20,9 +21,17 @@ export function calibrationDirectionCaption(result?: CalibrationResult | null): 
   return `${firstNm.toFixed(1)} нм → Y${firstRow.toFixed(3)}; ${lastNm.toFixed(1)} нм → Y${lastRow.toFixed(3)}. ${direction}`
 }
 
-export function useCalibrationProfile(fallback = 'default') {
+export function useCalibrationProfile(fallback = 'auto') {
   const [profile, update] = useState(() => {
-    try { return localStorage.getItem(KEY) || fallback } catch { return fallback }
+    try {
+      const stored = localStorage.getItem(KEY)
+      // Upgrade the former placeholder selection once; retain saved profiles
+      // and any subsequent explicit choice of the manual spectral region.
+      const value = stored === 'default' && !localStorage.getItem(DEFAULTS_VERSION_KEY) ? 'auto' : stored
+      if (value !== stored && value) localStorage.setItem(KEY, value)
+      localStorage.setItem(DEFAULTS_VERSION_KEY, '1')
+      return value || fallback
+    } catch { return fallback }
   })
   const setProfile = useCallback((value: string) => {
     update(value)

@@ -12,6 +12,7 @@ class CameraStatus(BaseModel):
     preview_active: bool = False
     recording_active: bool = False
     dark_current_active: bool = False
+    exposure_scan_active: bool = False
     error: str | None = None
 
 

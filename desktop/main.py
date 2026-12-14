@@ -3,6 +3,12 @@ from __future__ import annotations
 import argparse
 import logging
 import logging.handlers
+import os
+import shutil
+import signal
+import subprocess
+import time
+import urllib.request
 import sys
 from pathlib import Path
 
@@ -73,12 +79,15 @@ def request_close(server: LocalServer) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="CSBS desktop application")
     parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--dev", action="store_true", help="Run source UI through Vite without building")
     parser.add_argument("--self-test", type=Path, metavar="REPORT_JSON")
     args = parser.parse_args()
     resources = resource_root()
     data_dir = (args.data_dir or default_data_dir()).resolve()
     lock = None
     server = None
+    frontend_process = None
+    frontend_log = None
     try:
         prepare_data_dir(data_dir, resources)
         handler = logging.handlers.RotatingFileHandler(
@@ -105,12 +114,44 @@ def main() -> int:
             configure_file_dialog()
 
         webview.settings["ALLOW_DOWNLOADS"] = True
-        server = LocalServer()
+        if args.dev and getattr(sys, "frozen", False):
+            raise RuntimeError("Режим --dev доступен только при запуске из исходников.")
+        server = LocalServer(development=True) if args.dev else LocalServer()
         server.start()
+        frontend_url = f"{server.url}/?v={server.app.version}"
+        if args.dev:
+            npm = shutil.which("npm")
+            if not npm or not (resources / "frontend" / "node_modules").is_dir():
+                raise RuntimeError("Для запуска без сборки нужны Node.js и зависимости frontend.")
+            frontend_log = (data_dir / "logs" / "frontend-dev.log").open("a", encoding="utf-8")
+            frontend_process = subprocess.Popen(
+                [npm, "--prefix", str(resources / "frontend"), "run", "dev", "--", "--host", "127.0.0.1", "--port", "5173", "--strictPort"],
+                env={**os.environ, "CSBS_API_URL": server.url}, cwd=resources,
+                stdout=frontend_log, stderr=subprocess.STDOUT, start_new_session=sys.platform != "win32",
+            )
+            frontend_url = "http://127.0.0.1:5173"
+            deadline = time.monotonic()+15
+            while True:
+                if frontend_process.poll() is not None:
+                    raise RuntimeError("Не удалось запустить интерфейс. Проверьте frontend-dev.log и порт 5173.")
+                try:
+                    with urllib.request.urlopen(frontend_url, timeout=.5) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Интерфейс не ответил при запуске без сборки.")
+                time.sleep(.1)
+        from desktop.api import DesktopApi
+
+        desktop_api = DesktopApi()
         window = webview.create_window(
-            "CSBS — Hyperspectral Scan & Build System", f"{server.url}/?v={server.app.version}",
-            width=1280, height=850, min_size=(960, 640), background_color="#101820",
+            "Monitor Capture by Samara University", frontend_url,
+            width=1280, height=850, min_size=(960, 640), background_color="#101820", js_api=desktop_api,
         )
+
+        desktop_api._window = window
 
         def on_closing():
             return request_close(server)
@@ -136,6 +177,21 @@ def main() -> int:
             alert(str(exc))
         return 1
     finally:
+        if frontend_process and frontend_process.poll() is None:
+            if sys.platform == "win32":
+                frontend_process.terminate()
+            else:
+                os.killpg(frontend_process.pid, signal.SIGTERM)
+            try:
+                frontend_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if sys.platform == "win32":
+                    frontend_process.kill()
+                else:
+                    os.killpg(frontend_process.pid, signal.SIGKILL)
+                frontend_process.wait()
+        if frontend_log:
+            frontend_log.close()
         if server:
             server.stop()
         if lock:

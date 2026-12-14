@@ -13,7 +13,7 @@ function load(relative, globals = {}) {
   vm.runInNewContext(compiled, { module, exports: module.exports, require: () => ({}), ...globals }, { filename })
   return module.exports
 }
-const { calibrationSignature, reconcileCalibrationReferences: reconcile, updateSavedCalibrationProfile: savedProfile } = load('frontend/src/hooks/useCalibrationDraft.ts')
+const { calibrationSignature, reconcileCalibrationReferences: reconcile, updateSavedCalibrationProfile: savedProfile, restoreCalibrationDraft: restore } = load('frontend/src/hooks/useCalibrationDraft.ts')
 const result = { result_id: 'fit-original', object_fits: [] }
 const draft = { objectId: 'a', measurements: [{ measurement_id: '1', object_id: 'a', label: 'A' }, { measurement_id: '2', object_id: 'b', label: 'B' }], result, saved: 'profile-id', name: 'Profile', pending: true }
 const references = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }]
@@ -49,6 +49,27 @@ assert.equal(calibrationSignature(draft), calibrationSignature({ ...draft, model
 assert.notEqual(calibrationSignature(draft), calibrationSignature({ ...draft, model: 'linear' }))
 assert.notEqual(calibrationSignature(draft), calibrationSignature({ ...draft, useDerivative: false }))
 
+const restored = { measurements: [{ measurement_id: 'restored', object_id: 'laser', frame_width: 1024, frame_height: 768,
+  region: { x_start: 426, x_end: 471, y_start: 570, y_end: 765 },
+  settings: { exposure_us: 12000, gain_db: 20, pixel_format: 'mono8', binning: { horizontal: 2, vertical: 2 } } }],
+  search_region: { y_start: 570, y_end: 765 }, minimum_nm: 400, maximum_nm: 950, channels: 120,
+  direction: 'auto', model: 'auto', use_derivative: false, use_peaks: true }
+assert.equal(restore(draft, restored), draft)
+const recovered = restore({ ...draft, measurements: [], error: 'Old error' }, restored)
+assert.equal(recovered.measurements, restored.measurements)
+assert.equal(recovered.objectId, 'laser')
+assert.equal(recovered.region, restored.measurements[0].region)
+assert.equal(recovered.searchRegion, restored.search_region)
+assert.equal(recovered.searchConfirmed, true)
+assert.equal(recovered.binningId, '2x2')
+assert.equal(recovered.exposure, 12000)
+assert.equal(recovered.maximum, 950)
+assert.equal(recovered.useDerivative, false)
+assert.equal(recovered.usePeaks, true)
+assert.equal(recovered.result, null)
+assert.equal(recovered.saved, null)
+assert.equal(recovered.error, null)
+
 let cachedDraft
 const client = { getQueryData: () => cachedDraft, setQueryData: (_key, update) => { cachedDraft = update(cachedDraft) } }
 const { useCalibrationDraft } = load('frontend/src/hooks/useCalibrationDraft.ts', { require: name => name === 'react'
@@ -58,6 +79,8 @@ const { useCalibrationDraft } = load('frontend/src/hooks/useCalibrationDraft.ts'
 let session = useCalibrationDraft()
 assert.equal(session.draft.model, 'auto')
 assert.equal(session.draft.useDerivative, true)
+assert.equal(session.draft.usePeaks, true)
+assert.equal(session.draft.searchConfirmed, false)
 cachedDraft = { ...session.draft, ...draft }
 session = useCalibrationDraft()
 const originalSignature = session.currentSignature()
@@ -74,6 +97,21 @@ cachedDraft = { ...cachedDraft, result, saved: 'profile-id' }
 session.setter('name')('Renamed fit')
 assert.equal(cachedDraft.result, result)
 assert.equal(cachedDraft.saved, 'profile-id')
+const fitSignature = session.currentSignature()
+session.setter('searchConfirmed')(true)
+session.setter('searchRegion')({ y_start: 100, y_end: 300 })
+assert.equal(cachedDraft.searchConfirmed, false)
+assert.equal(cachedDraft.result, null)
+assert.equal(cachedDraft.saved, null)
+assert.equal(cachedDraft.measurements, draft.measurements)
+assert.notEqual(session.currentSignature(), fitSignature)
+cachedDraft = { ...cachedDraft, result, saved: 'profile-id', searchConfirmed: true }
+session.setter('frame')({ width: 100, height: 500 })
+assert.equal(cachedDraft.searchConfirmed, false)
+cachedDraft = { ...cachedDraft, result, saved: 'profile-id' }
+session.setter('usePeaks')(false)
+assert.equal(cachedDraft.result, null)
+assert.equal(cachedDraft.saved, null)
 
 const frontendRequire = require('node:module').createRequire(path.join(root, 'frontend/package.json'))
 const React = frontendRequire('react')
@@ -112,6 +150,14 @@ assert.equal(storage.has('csbs-calibration-profile'), false)
 assert.deepEqual(states, ['default', 'recorded'])
 window.dispatchEvent(new FakeStorageEvent('csbs-calibration-profile', 'another-tab'))
 assert.deepEqual(states, ['another-tab', 'another-tab'])
+storage.set('csbs-calibration-profile', 'default')
+storage.delete('csbs-calibration-defaults-v1')
+const migrated = useCalibrationProfile()
+assert.equal(migrated.profile, 'auto')
+assert.equal(storage.get('csbs-calibration-profile'), 'auto')
+migrated.setProfile('default')
+assert.equal(useCalibrationProfile().profile, 'default')
+
 ;(async () => {
   const calls = []
   const { api } = load('frontend/src/api/client.ts', { fetch: async (url, init) => {
@@ -141,8 +187,24 @@ assert.deepEqual(states, ['another-tab', 'another-tab'])
   await api.solveCalibration(['measurement'], 400, 1000, 120)
   await api.solveCalibration(['measurement'], 400, 1000, 120, 'decreasing', 'linear', false)
   assert.deepEqual(calls.map(call => JSON.parse(call.init.body)), [
-    { measurement_ids: ['measurement'], minimum_nm: 400, maximum_nm: 1000, channels: 120, direction: 'auto', model: 'auto', use_derivative: true },
-    { measurement_ids: ['measurement'], minimum_nm: 400, maximum_nm: 1000, channels: 120, direction: 'decreasing', model: 'linear', use_derivative: false },
+    { measurement_ids: ['measurement'], minimum_nm: 400, maximum_nm: 1000, channels: 120, direction: 'auto', model: 'auto', use_derivative: true, use_peaks: true },
+    { measurement_ids: ['measurement'], minimum_nm: 400, maximum_nm: 1000, channels: 120, direction: 'decreasing', model: 'linear', use_derivative: false, use_peaks: true },
   ])
+  await api.solveCalibration(['measurement'], 400, 1000, 120, 'auto', 'auto', true, { y_start: 100, y_end: 300 }, false)
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body).search_region, { y_start: 100, y_end: 300 })
+  assert.equal(JSON.parse(calls.at(-1).init.body).use_peaks, false)
+  calls.length = 0
+  const file = { name: 'Моя калибровка.json' }
+  await api.importCalibrationProfile(file, 2)
+  const importUrl = new URL(calls[0].url, 'http://localhost')
+  assert.equal(importUrl.pathname, '/api/v1/calibration/profiles/import')
+  assert.equal(importUrl.searchParams.get('filename'), file.name)
+  assert.equal(importUrl.searchParams.get('binning'), '2')
+  assert.equal(calls[0].init.method, 'POST')
+  assert.equal(calls[0].init.body, file)
+  calls.length = 0
+  await api.restoreCalibrationMeasurements(id)
+  assert.equal(calls[0].url, `/api/v1/calibration/profiles/${encodeURIComponent(id)}/measurements`)
+  assert.equal(calls[0].init.method, 'POST')
   console.log('calibration management state, shared selection, and API checks passed')
 })().catch(error => { console.error(error); process.exitCode = 1 })

@@ -151,6 +151,12 @@ class DarkCurrentStore:
         path = Path(root).expanduser().absolute()
         self.root = path.parent.resolve() / path.name
         self._lock = RLock()
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def _root(self, *, create: bool = False) -> Path:
         if self.root.is_symlink() or self.root.resolve() != self.root:
@@ -235,6 +241,8 @@ class DarkCurrentStore:
                 raise ValueError("Повтор настроек в профиле тёмного тока")
             seen.add(key)
             entry["settings"] = settings
+            if "frame_rate" in entry:
+                _number(entry["frame_rate"], "Установленная частота кадров", positive=True)
             readback = entry.get("parameter_readback")
             if readback is not None and (not isinstance(readback, dict) or any(
                     readback.get(name) is not True for name in ("exposure_us", "gain_db"))):
@@ -309,6 +317,9 @@ class DarkCurrentStore:
 
     def add_entry(self, profile_id: str, mean: np.ndarray, settings: dict, frame_count: int) -> dict:
         readback = copy.deepcopy(settings.get("parameter_readback")) if isinstance(settings, dict) else None
+        frame_rate = settings.get("frame_rate") if isinstance(settings, dict) else None
+        if frame_rate is not None:
+            frame_rate = _number(frame_rate, "Установленная частота кадров", positive=True)
         settings = normalize_capture_settings(settings)
         frame_count = _integer(frame_count, "Число кадров")
         if frame_count > 1000000:
@@ -343,6 +354,8 @@ class DarkCurrentStore:
                          "size_bytes": Path(temporary).stat().st_size, "sha256": _digest(Path(temporary))}
                 if readback is not None:
                     entry["parameter_readback"] = readback
+                if frame_rate is not None:
+                    entry["frame_rate"] = frame_rate
                 stored_size = sum(item["size_bytes"] for item in profile["entries"]) + entry["size_bytes"]
                 native_size = sum(math.prod(item["shape"]) * 4 for item in profile["entries"]) + array.nbytes
                 if max(stored_size, native_size) > MAX_PROFILE_BYTES:
@@ -411,6 +424,7 @@ class DarkCurrentStore:
             if destination.exists() or destination.is_symlink():
                 raise ValueError("Профиль тёмного тока с этим ID уже существует")
             directory.rename(destination)
+            self._revision += 1
             return self._summary(profile)
 
     def abort(self, profile_id: str) -> None:
@@ -449,17 +463,33 @@ class DarkCurrentStore:
             self._read(directory)
             _safe_tree(directory)
             shutil.rmtree(directory)
+            self._revision += 1
+
+    @staticmethod
+    def _compatible_entries(profile: dict, settings: dict) -> list[dict]:
+        if profile["camera_serial"] != settings["camera_serial"]:
+            raise ValueError("Профиль тёмного тока относится к другой камере")
+        entries = [entry for entry in profile["entries"] if _geometry(entry["settings"]) == _geometry(settings)]
+        if not entries:
+            raise ValueError("Геометрия, режим или глубина сигнала записи несовместимы с профилем тёмного тока")
+        return entries
+
+    def parameter_ranges(self, profile_id: str, capture_settings: dict) -> dict:
+        """Bounds for a matching geometry; lookup still validates each grid cell."""
+        settings = normalize_capture_settings(capture_settings)
+        with self._lock:
+            profile = self._read(self._directory(profile_id))
+            entries = self._compatible_entries(profile, settings)
+            return {key: [min(entry["settings"][key] for entry in entries),
+                          max(entry["settings"][key] for entry in entries)]
+                    for key in ("exposure_us", "gain_db")}
 
     def lookup(self, profile_id: str, capture_settings: dict) -> tuple[np.ndarray, dict]:
         settings = normalize_capture_settings(capture_settings)
         with self._lock:
             directory = self._directory(profile_id)
             profile = self._read(directory)
-            if profile["camera_serial"] != settings["camera_serial"]:
-                raise ValueError("Профиль тёмного тока относится к другой камере")
-            compatible = [entry for entry in profile["entries"] if _geometry(entry["settings"]) == _geometry(settings)]
-            if not compatible:
-                raise ValueError("Геометрия, режим или глубина сигнала записи несовместимы с профилем тёмного тока")
+            compatible = self._compatible_entries(profile, settings)
             exposure, gain = settings["exposure_us"], settings["gain_db"]
             grid = {(entry["settings"]["exposure_us"], entry["settings"]["gain_db"]): entry for entry in compatible}
             if (exposure, gain) in grid:

@@ -92,6 +92,10 @@ def _apply_dark_current(hsi, dark_path: Path, build_params) -> None:
 
     source_data_type = _detect_source_data_type(dark_path)
     dark_params = copy.deepcopy(build_params)
+    # Scan times belong to the signal recording, never to a separate dark file.
+    dark_params.capture_settings.pop("motion_interval_ns", None)
+    dark_params.capture_settings.pop("zifon_scan", None)
+    dark_params.capture_settings.pop("frame_count", None)
     dark_metadata_path = build_metadata_path_for_source(dark_path)
     if dark_metadata_path.is_file():
         dark_metadata = load_build_metadata(dark_metadata_path)
@@ -106,7 +110,7 @@ def _apply_dark_current(hsi, dark_path: Path, build_params) -> None:
 
     if dark_hsi.data is None or dark_hsi.data.shape[0] == 0:
         raise ValueError(f"Dark-current source produced no frames: {dark_path}")
-    if source_data_type == "raw" and dark_hsi.data.dtype != hsi.data.dtype:
+    if (source_data_type == "raw" or dark_path.suffix.lower() == ".mkv") and dark_hsi.data.dtype != hsi.data.dtype:
         raise ValueError("Глубина сигнала тёмного кадра отличается от записи. Снимите тёмный ток с той же глубиной сигнала.")
 
     dark_mean = dark_hsi.data.astype(np.float32).mean(axis=0)
@@ -130,7 +134,7 @@ def _apply_dark_current(hsi, dark_path: Path, build_params) -> None:
 def _detect_source_data_type(source_path: Path) -> str:
     if source_path.is_dir():
         return "images"
-    if source_path.suffix.lower() in {".avi", ".mp4"}:
+    if source_path.suffix.lower() in {".avi", ".mp4", ".mkv"}:
         return "video"
     if source_path.suffix.lower() == ".raw":
         return "raw"
@@ -333,6 +337,7 @@ class _BuildJob:
     error: str | None = None
     result: HsiInfo | None = None
     thread: Thread | None = None
+    output_dir: Path | None = None
 
 
 @dataclass
@@ -365,6 +370,7 @@ class HsiBuildService:
         job = _BuildJob(job_id=job_id, params=params)
         job.thread = Thread(target=self._run_build, args=(job,), daemon=True)
         with self._lock:
+            job.output_dir = self.hsi_dir
             self._jobs[job_id] = job
         self._persist_job(job)
         job.thread.start()
@@ -403,10 +409,11 @@ class HsiBuildService:
         source_name = source.name.removesuffix("_frames") if source.name.endswith("_frames") else source.stem
         output_name = job.params.output_name or source_name
         output_format = job.params.output_format or "tiff"
+        output_dir = job.output_dir or self.hsi_dir
         if output_format == "envi":
-            output_path = self.hsi_dir / output_name
+            output_path = output_dir / output_name
         else:
-            output_path = self.hsi_dir / f"{output_name}.tiff"
+            output_path = output_dir / f"{output_name}.tiff"
 
         def on_progress(progress: float, message: str) -> None:
             with self._lock:
@@ -439,6 +446,7 @@ class HsiBuildService:
             "stage": job.stage,
             "message": job.message,
             "error": job.error,
+            "output_dir": str(job.output_dir) if job.output_dir else None,
             "params": job.params.model_dump(),
             "result": job.result.model_dump() if job.result else None,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -455,6 +463,7 @@ class HsiBuildService:
             data = json.load(file)
         params = BuildParams.model_validate(data["params"])
         job = _BuildJob(job_id=job_id, params=params, status=data.get("status", "unknown"))
+        job.output_dir = Path(data["output_dir"]) if data.get("output_dir") else None
         job.progress = float(data.get("progress", 0))
         job.stage = data.get("stage")
         job.message = data.get("message")

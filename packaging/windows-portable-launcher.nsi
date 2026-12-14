@@ -8,7 +8,7 @@ Unicode true
   !error "Pass -DStageDir=<absolute staged CSBS directory>"
 !endif
 !ifndef AppVersion
-  !define AppVersion "0.3.6"
+  !define AppVersion "0.3.21"
 !endif
 Name "CSBS"
 OutFile "${StageDir}/CSBS.exe"

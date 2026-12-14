@@ -18,12 +18,12 @@ class Binning(BaseModel):
 
 
 class BuildParams(BaseModel):
-    source_path: str = Field(description="RAW recording, AVI/MP4 video, or image directory")
+    source_path: str = Field(description="RAW recording, MKV/AVI/MP4 video, or image directory")
     metadata_path: str | None = Field(
         None,
         description=(
             "Path to build_params JSON (local push-broom builder); auto-detected from source stem if omitted. "
-            "RAW recordings also require their .raw.json and .raw.frames capture sidecars."
+            "RAW recordings also require .raw.json and .raw.frames. Zyfon MKV/AVI requires .mkv.frames/.avi.frames."
         ),
     )
     data_source: str | None = Field(
@@ -40,7 +40,7 @@ class BuildParams(BaseModel):
     dark_current_path: str | None = Field(
         None,
         description=(
-            "Optional RAW or AVI/MP4 recording made with the shutter closed. Its frames use the scan's "
+            "Optional RAW or MKV/AVI/MP4 recording made with the shutter closed. Its frames use the scan's "
             "ROI and spectral grid, are averaged and subtracted from every line of the built cube. "
             "Keep the dark recording's own capture/build sidecars; signal depth and geometry must match."
         ),

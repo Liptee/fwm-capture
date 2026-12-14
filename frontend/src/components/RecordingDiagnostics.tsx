@@ -6,7 +6,7 @@ function diagnosticNumber(value: number | null | undefined, digits = 0, unit = '
   return typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(digits)}${unit}` : '—'
 }
 
-const formatNames = { raw: 'RAW без сжатия', avi: 'AVI', png: 'PNG' }
+const formatNames = { raw: 'RAW без сжатия', avi: 'AVI', mkv: 'MKV (FFV1)', png: 'PNG' }
 
 export function RecordingDiagnostics({ status }: { status: RecordingStatus }) {
   const diagnostics = status.diagnostics

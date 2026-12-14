@@ -15,10 +15,13 @@ from tis_camera.gentl_env import ensure_gentl_path
 
 from services.capture.service import CaptureService
 from services.calibration.service import CalibrationService
+from services.output_settings import OutputSettings
+from services.zifon.service import ZifonService
 from services.hsi.service import HsiBuildService
-from services.web_api.routers import calibration, camera, dark_current, files, hsi, recording, ws
+from services.web_api.routers import calibration, camera, dark_current, exposure_scan, files, hsi, network, recording, settings, ws, zifon
 from shared.paths import (
     CALIBRATION_DIR,
+    DATA_DIR,
     DARK_CURRENT_DIR,
     DEFAULT_CALIBRATION_PROFILE,
     HSI_DIR,
@@ -36,17 +39,22 @@ async def lifespan(app: FastAPI):
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     HSI_DIR.mkdir(parents=True, exist_ok=True)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    from services.calibration.defaults import ensure_default_profiles
 
+    ensure_default_profiles(CALIBRATION_DIR, PROJECT_ROOT)
+
+    app.state.output_settings = OutputSettings(DATA_DIR)
     app.state.capture_service = CaptureService(
-        recordings_dir=RECORDINGS_DIR,
+        recordings_dir=app.state.output_settings.recordings_dir,
         calibration_dir=CALIBRATION_DIR,
         dark_current_dir=DARK_CURRENT_DIR,
+        zifon=app.state.zifon_service,
     )
     hsi_backend = os.environ.get("HSI_BACKEND", "native")
     if hsi_backend in {"fw-monitor", "fw_monitor_hs"}:
         hsi_backend = "native"
     app.state.hsi_service = HsiBuildService(
-        hsi_dir=HSI_DIR,
+        hsi_dir=app.state.output_settings.hsi_dir,
         jobs_dir=JOBS_DIR,
         backend=hsi_backend,
         calibration_dir=CALIBRATION_DIR,
@@ -58,6 +66,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await asyncio.to_thread(app.state.capture_service.finish_exposure_scan)
+        await asyncio.to_thread(app.state.zifon_service.shutdown)
         await asyncio.to_thread(app.state.capture_service.finish_dark_current)
         await app.state.capture_service.disconnect()
         get_camera_backend().shutdown_library()
@@ -66,10 +76,13 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="HSI Web API",
-        version="0.3.6",
+        version="0.3.21",
         description="API управления гиперспектральной системой съёмки",
         lifespan=lifespan,
     )
+
+    app.state.zifon_service = ZifonService()
+    network.install_guard(app)
 
     app.add_middleware(
         CORSMiddleware,
@@ -84,10 +97,14 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    app.include_router(zifon.router, prefix="/api/v1/zifon", tags=["zifon"])
+    app.include_router(settings.router, prefix="/api/v1/settings", tags=["settings"])
+    app.include_router(network.router, prefix="/api/v1/settings/network", tags=["settings"])
     app.include_router(calibration.router, prefix="/api/v1/calibration", tags=["calibration"])
     app.include_router(dark_current.router, prefix="/api/v1/dark-current", tags=["dark-current"])
     app.include_router(camera.router, prefix="/api/v1/camera", tags=["camera"])
     app.include_router(recording.router, prefix="/api/v1/recording", tags=["recording"])
+    app.include_router(exposure_scan.router, prefix="/api/v1/exposure-scan", tags=["exposure-scan"])
     app.include_router(hsi.router, prefix="/api/v1/hsi", tags=["hsi"])
     app.include_router(files.router, prefix="/api/v1/files", tags=["files"])
     app.include_router(ws.router, prefix="/ws", tags=["websocket"])

@@ -24,6 +24,7 @@ class CaptureBuildMetadata:
     pitch: float = 0.3
     tangent: float = 0.0
     spectral_sampling_rows: list[float] | None = None
+    focus_distance: float | None = None
 
     def to_build_params_dict(self, *, capture_settings: dict | None = None) -> dict[str, Any]:
         roi_dict = self.roi.to_fw_monitor_roi() if self.roi else None
@@ -31,7 +32,7 @@ class CaptureBuildMetadata:
             "hyper_device_params": {
                 "pitch": self.pitch,
                 "tangent": self.tangent,
-                "focus_distance": None,
+                "focus_distance": self.focus_distance,
                 "roi": roi_dict,
                 "flip_wavelengths": self.flip_wavelengths,
                 "frame_orientation": self.frame_orientation,
@@ -178,6 +179,7 @@ def resolve_hsi_build_metadata(
         pitch=float(profile.get("pitch", 0.3)),
         tangent=float(profile.get("tangent", 0.0)),
         spectral_sampling_rows=sampling_rows,
+        focus_distance=profile.get("focus_distance"),
     )
 
 

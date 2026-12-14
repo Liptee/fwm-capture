@@ -205,8 +205,8 @@ def test_solver_options_are_forwarded_and_preserved_in_result_provenance(session
     result = session.solve([measurement["measurement_id"]], 400, 1000, 3, model=model, use_derivative=use_derivative)
     expected = {"model": model, "use_derivative": use_derivative}
     assert fake_solver.call_args.kwargs == expected
-    assert result["provenance"]["solver_options"] == expected
-    assert session._results[result["result_id"]]["provenance"]["solver_options"] == expected
+    assert result["provenance"]["solver_options"] == {**expected, "use_peaks": True}
+    assert session._results[result["result_id"]]["provenance"]["solver_options"] == {**expected, "use_peaks": True}
 
 
 def update_references(session):
@@ -274,3 +274,119 @@ def test_unknown_reference_is_not_added(session):
     with pytest.raises(KeyError, match="Эталон"):
         add(session, object_id="missing-object")
     assert not session._measurements
+
+
+def test_search_and_peak_choices_are_preserved_in_saved_provenance(session, monkeypatch):
+    from services.calibration import solver
+
+    captured = []
+
+    def fitted(*args, **options):
+        captured.append(copy.deepcopy(options))
+        return fit_result(*args, model=options["model"], use_derivative=options["use_derivative"])
+
+    monkeypatch.setattr(solver, "solve_calibration", fitted)
+    measurement = add(session)
+    bounds = {"y_start": 1, "y_end": 20}
+    result = session.solve([measurement["measurement_id"]], 400, 1000, 3,
+                           search_region=bounds, use_peaks=False)
+    expected = {"model": "auto", "use_derivative": True, "search_region": bounds, "use_peaks": False}
+    assert captured == [expected]
+    assert result["provenance"]["solver_options"] == expected
+    bounds["y_end"] = 100
+    profile = session.save("Peak settings", result["result_id"])
+    assert profile["provenance"]["solver_options"]["search_region"]["y_end"] == 20
+
+
+def restorable_profile(session, fake_solver):
+    sample = raw_measurement(frame_height=32, intensity=[10, 20, 30, 80, 100, 70, 30, 10] * 4,
+                             region={"x_start": 2, "x_end": 6, "y_start": 1, "y_end": 31})
+    sample["settings"]["roi"]["height"] = 32
+    measurement = add(session, sample)
+    fake_solver.side_effect = lambda *args, **options: fit_result(
+        *args, model=options["model"], use_derivative=options["use_derivative"])
+    result = session.solve([measurement["measurement_id"]], 400, 1000, 3,
+                           search_region={"y_start": 1, "y_end": 31}, use_derivative=False)
+    return session.save("Reusable measurements", result["result_id"]), measurement
+
+
+def test_restore_keeps_native_signals_and_options_with_new_session_ids(session, fake_solver):
+    profile, original = restorable_profile(session, fake_solver)
+    session.rename_reference("Spectralon", "New display name")
+    restored = session.restore_profile_measurements(profile["name"])
+    sample = restored["measurements"][0]
+    assert sample["measurement_id"] != original["measurement_id"]
+    assert sample["intensity"] == original["intensity"]
+    assert sample["region"] == original["region"]
+    assert sample["settings"] == original["settings"]
+    assert sample["label"] == "New display name"
+    assert restored["search_region"] == {"y_start": 1, "y_end": 31}
+    assert restored["minimum_nm"] == 400 and restored["maximum_nm"] == 1000
+    assert restored["channels"] == 3 and restored["use_derivative"] is False
+    sample["intensity"][0] = -99
+    assert session._measurements[sample["measurement_id"]]["intensity"][0] == 10
+
+
+def test_restore_rejects_changed_reference_without_partial_registration(session, fake_solver):
+    profile, _ = restorable_profile(session, fake_solver)
+    before = copy.deepcopy(session._measurements)
+    update_references(session)
+    with pytest.raises(ValueError, match="изменились"):
+        session.restore_profile_measurements(profile["name"])
+    assert session._measurements == before
+
+
+@pytest.mark.parametrize("corruption", ["nan", "region", "settings", "frame_count", "object_id", "exposure", "direction"])
+def test_restore_validates_archived_measurements_before_registration(session, fake_solver, corruption):
+    profile, _ = restorable_profile(session, fake_solver)
+    path = session.calibration_dir / profile["name"] / "profile.json"
+    stored = json.loads(path.read_text())
+    sample = stored["provenance"]["measurements"][0]
+    if corruption == "nan": sample["intensity"][5] = float("nan")
+    elif corruption == "region": sample["region"]["x_end"] = 100
+    elif corruption == "settings": sample["settings"]["binning"] = None
+    elif corruption == "frame_count": sample["frame_count"] = 0
+    elif corruption == "exposure": sample["settings"]["exposure_us"] = float("inf")
+    elif corruption == "direction": stored["result"].update(direction_source="manual", direction="sideways")
+    else: sample["object_id"] = []
+    path.write_text(json.dumps(stored))
+    before = copy.deepcopy(session._measurements)
+    with pytest.raises(ValueError):
+        session.restore_profile_measurements(profile["name"])
+    assert session._measurements == before
+
+
+def test_restore_preserves_session_limit_atomically(session, fake_solver):
+    profile, _ = restorable_profile(session, fake_solver)
+    for _ in range(31): add(session)
+    before = copy.deepcopy(session._measurements)
+    with pytest.raises(ValueError, match="32 измерений"):
+        session.restore_profile_measurements(profile["name"])
+    assert session._measurements == before
+
+
+def test_failed_calculation_archives_reproducible_inputs(session, fake_solver):
+    original = add(session)
+    fake_solver.side_effect = ValueError("Spectrum mismatch")
+    with pytest.raises(ValueError, match="Spectrum mismatch"):
+        session.solve([original["measurement_id"]], 400, 1000, 3)
+    path, = (session.calibration_dir / "diagnostics").glob("failed-*.json")
+    stored = json.loads(path.read_text())
+    assert stored["error"] == "Spectrum mismatch"
+    assert stored["measurements"] == [original]
+    assert stored["reference_objects"][0]["id"] == original["object_id"]
+    assert stored["solver_options"]["minimum_nm"] == 400
+    assert stored["solver_options"]["channels"] == 3
+    assert stored["solver_options"]["use_peaks"] is True
+
+
+def test_failed_diagnostics_do_not_follow_symlinks_or_hide_original_error(session, fake_solver, tmp_path):
+    original = add(session)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    session.calibration_dir.mkdir()
+    (session.calibration_dir / "diagnostics").symlink_to(outside, target_is_directory=True)
+    fake_solver.side_effect = ValueError("Spectrum mismatch")
+    with pytest.raises(ValueError, match="Spectrum mismatch"):
+        session.solve([original["measurement_id"]], 400, 1000, 3)
+    assert not list(outside.iterdir())

@@ -106,7 +106,7 @@ def _display_name(name: str) -> str:
     return name
 
 
-def save_profile(calibration_dir: str | Path, name: str, result: dict) -> dict:
+def save_profile(calibration_dir: str | Path, name: str, result: dict, *, device_params: dict | None = None) -> dict:
     """Save under a fresh slug-ID; profile.json is published only when complete."""
     name = _display_name(name)
     result = _validated_result(result)
@@ -138,6 +138,10 @@ def save_profile(calibration_dir: str | Path, name: str, result: dict) -> dict:
               "distortion_coefficients": None, "rotation_angle": None,
               "wavelengths": result["wavelengths_nm"],
               "spectral_sampling_rows": result["spectral_sampling_rows"]}
+    if device_params is not None:
+        device = copy.deepcopy(device_params)
+        roi = device["roi"]
+        profile["description"] = "Импортированная готовая калибровка"
     try:
         (directory / ".incomplete").touch(exist_ok=False)
         _write_json(directory, "roi.json", roi)
@@ -193,6 +197,11 @@ def _managed_profile(calibration_dir: str | Path, profile_id: str) -> tuple[Path
     return directory, {**profile, "name": profile_id}
 
 
+def read_profile(calibration_dir: str | Path, profile_id: str) -> dict:
+    """Read one managed profile with the same path checks as profile edits."""
+    return _managed_profile(calibration_dir, profile_id)[1]
+
+
 def rename_profile(calibration_dir: str | Path, profile_id: str, display_name: str) -> dict:
     """Change the label atomically while retaining the profile ID and directory."""
     display_name = _display_name(display_name)
@@ -204,8 +213,8 @@ def rename_profile(calibration_dir: str | Path, profile_id: str, display_name: s
 
 def delete_profile(calibration_dir: str | Path, profile_id: str) -> None:
     """Delete only a saved profile subtree, without following provenance paths."""
-    if profile_id == "default":
-        raise ValueError("Базовый профиль default нельзя удалить")
+    if profile_id in {"default", "default_1x1", "default_2x2"}:
+        raise ValueError(f"Базовый профиль {profile_id} нельзя удалить")
     directory, _ = _managed_profile(calibration_dir, profile_id)
     for path in directory.rglob("*"):
         if path.is_symlink() or path.resolve() != path or not path.resolve().is_relative_to(directory):

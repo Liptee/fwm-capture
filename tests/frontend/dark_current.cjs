@@ -52,7 +52,8 @@ function harness(ComponentFile, componentName, extraImports = {}) {
     'dark-current-profiles': { profiles: [profile] }, 'dark-current-active': { job: null },
     'dark-current-plan': { configurations: 180, frames: 3420, estimated_seconds: 90, estimated_bytes: 1024 ** 3, exposures_us: [1000, 40000], gains_db: [0, 24] },
     'recording-files': { files: [{ path: 'scan.raw', name: 'scan.raw' }, { path: 'dark.raw', name: 'dark.raw' }] },
-    calibration: { profiles: [{ name: 'default' }] },
+    'recording-name': { output_name: 'scan_001' },
+    calibration: { profiles: [{ name: 'default' }, { name: 'default_2x2' }] },
   }
   const errors = {}, fetching = {}, pending = {}
   let debounceReady = true
@@ -89,6 +90,7 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   }
   const api = new Proxy({}, { get: (_target, key) => async (...args) => { calls.push(['api', key, args]); return key === 'startBuild' ? { job_id: 'build', status: 'queued' } : running } })
   const imports = { react, '@mui/material': mui, '@tanstack/react-query': queries,
+    '../hooks/useSessionState': { useSessionState: (_page, _field, initial) => react.useState(initial), useSessionRef: (_page, _field, initial) => react.useRef(initial) },
     '../api/client': { api }, '../constants/capture': load('frontend/src/constants/capture.ts'),
     '../hooks/useDebouncedValue': { useDebouncedValue: value => debounceReady ? value : 'previous inputs' },
     '../hooks/useCalibrationProfile': { useCalibrationProfile: () => ({ profile: 'recorded', setProfile: () => {} }), calibrationDirectionCaption: () => '' },
@@ -106,6 +108,25 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   const page = harness('frontend/src/pages/DarkCurrentPage.tsx', 'DarkCurrentPage')
   let tree = page.render()
   page.flush(); tree = page.render()
+  const catalog = elements(tree, node => node.type === 'Card' && node.props.component === 'aside' && node.props['aria-label'] === 'Сохранённые профили')[0]
+  assert.ok(catalog)
+  assert.equal(elements(catalog, node => node.type === 'Accordion').length, 0)
+  assert.equal(select(tree, 'Режим камеры'), undefined)
+  assert.equal(select(tree, 'Частота кадров').props.value, '2048x1536@60')
+  assert.deepEqual(elements(select(tree, 'Частота кадров'), node => node.type === 'MenuItem').map(node => node.props.value), ['2048x1536@60', '2048x1536@120'])
+  assert.equal(JSON.parse(page.options().find(option => option.queryKey[0] === 'dark-current-plan').queryKey[1]).mode, '2048x1536@60')
+  assert.ok(!text(tree).includes('Область сенсора и подготовка'))
+  assert.ok(!elements(tree, node => node.type === 'TextField' && node.props.size === 'small').length)
+  const parameterColumn = elements(tree, node => node.type === 'Stack').find(node => {
+    const cards = elements(node, item => item.type === 'Card')
+    return cards.length === 2 && cards[0].props['aria-label'] === 'Параметры измерения' && cards[1].props['aria-label'] === 'Диапазоны камеры'
+  })
+  assert.ok(parameterColumn)
+  for (const label of ['Диапазоны камеры', 'Параметры измерения', 'Запуск съёмки']) {
+    assert.equal(elements(tree, node => node.type === 'Card' && node.props['aria-label'] === label).length, 1)
+  }
+  assert.ok(!elements(tree, node => node.type === 'Typography' && node.props.children === 'Темновые токи').length)
+  assert.ok(elements(tree, node => node.type === 'Accordion').every(node => !node.props.defaultExpanded))
   assert.equal(field(tree, 'Экспозиция от, мкс').props.value, 2500)
   assert.equal(field(tree, 'Экспозиция до, мкс').props.value, 40000)
   assert.equal(field(tree, 'Усиление до, дБ').props.value, 24)
@@ -116,16 +137,16 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   assert.ok(text(tree).includes('Место для сбора: до 1.0 ГБ'))
   assert.ok(text(tree).includes('после прогрева камеры'))
   assert.ok(text(tree).includes('Режим: 2048×1536 · 60 кадров/с'))
-  assert.equal(button(tree, 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, true)
   checkbox(tree, 'Объектив закрыт: свет не попадает на сенсор').props.onChange({ target: { checked: true } })
   tree = page.render()
-  assert.equal(button(tree, 'Собрать данные для темновых токов').props.disabled, false)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, false)
   page.pending['dark-current-active'] = true
-  assert.equal(button(page.render(), 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(page.render(), 'Начать съёмку').props.disabled, true)
   page.pending['dark-current-active'] = false
   page.errors['dark-current-plan'] = new Error('Формат не поддерживается')
   tree = page.render()
-  assert.equal(button(tree, 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, true)
   assert.ok(text(tree).includes('Формат не поддерживается'))
   delete page.errors['dark-current-plan']
   field(tree, 'Экспозиция до, мкс').props.onChange({ target: { value: '2500' } })
@@ -136,29 +157,38 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   assert.equal(field(tree, 'Точек усиления').props.disabled, true)
   page.setDebounce(false)
   tree = page.render()
-  assert.equal(button(tree, 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, true)
   assert.ok(!text(tree).includes('Место для сбора: до')) // The old estimate cannot describe changed inputs.
   page.setDebounce(true)
   for (const label of ['8 бит', '16 бит']) checkbox(tree, label).props.onChange({ target: { checked: false } })
-  assert.equal(button(page.render(), 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(page.render(), 'Начать съёмку').props.disabled, true)
   checkbox(page.render(), '16 бит').props.onChange({ target: { checked: true } })
   tree = page.render()
   field(tree, 'Кадров на точку').props.onChange({ target: { value: '129' } })
-  assert.equal(button(page.render(), 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(page.render(), 'Начать съёмку').props.disabled, true)
   field(page.render(), 'Кадров на точку').props.onChange({ target: { value: '16' } })
   tree = page.render()
-  button(tree, 'Собрать данные для темновых токов').props.onClick()
+  select(tree, 'Частота кадров').props.onChange({ target: { value: '2048x1536@120' } })
+  tree = page.render()
+  const plan120 = page.options().find(option => option.queryKey[0] === 'dark-current-plan')
+  assert.equal(JSON.parse(plan120.queryKey[1]).mode, '2048x1536@120')
+  await plan120.queryFn()
+  assert.equal(page.calls.at(-1)[2][0].mode, '2048x1536@120')
+  button(tree, 'Начать съёмку').props.onClick()
   const snapshot = page.calls.at(-1)[2]
   assert.equal(snapshot.exposure_points, 1)
   assert.equal(snapshot.gain_points, 1)
   assert.equal(snapshot.roi, null)
+  assert.equal(snapshot.mode, '2048x1536@120')
   assert.deepEqual([...snapshot.pixel_formats], ['mono16'])
   await page.mutations()[0].mutationFn(snapshot)
   assert.equal(page.calls.at(-1)[1], 'startDarkCurrent')
+  assert.equal(page.calls.at(-1)[2][0].mode, '2048x1536@120')
   page.mutations()[0].onSuccess(running)
   tree = page.render()
   assert.equal(field(tree, 'Экспозиция от, мкс').props.disabled, true)
-  assert.equal(button(tree, 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(select(tree, 'Частота кадров').props.disabled, true)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, true)
   assert.ok(text(tree).includes('Осталось примерно —')) // Unknown ETA stays unknown.
   assert.ok(text(tree).includes('Усреднение кадров'))
   assert.ok(!text(tree).includes('settling_and_averaging'))
@@ -184,7 +214,7 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   assert.ok(page.calls.some(([action, key]) => action === 'invalidate' && key[0] === 'dark-current-profiles'))
   // New mount restores the server-owned task; a stale status of another job cannot overwrite it.
   const reconnect = harness('frontend/src/pages/DarkCurrentPage.tsx', 'DarkCurrentPage')
-  const recoveredRequest = { name: 'Профиль после перезагрузки', mode: '2048x1536@60',
+  const recoveredRequest = { name: 'Профиль после перезагрузки', mode: '2048x1536@120',
     exposure_min_us: 1200, exposure_max_us: 9600, exposure_points: 2, gain_min_db: 3, gain_max_db: 15, gain_points: 2,
     frame_count: 6, pixel_formats: ['mono8', 'mono16'], binnings: [{ horizontal: 1, vertical: 1 }, { horizontal: 2, vertical: 2 }, { horizontal: 1, vertical: 2 }, { horizontal: 2, vertical: 1 }],
     roi: { x: 0, y: 16, width: 512, height: 256 },
@@ -193,7 +223,7 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   reconnect.data['dark-current-active'] = { job: recoveredJob }
   reconnect.camera.dark_current_active = true
   reconnect.render(); reconnect.flush(); reconnect.render(); reconnect.flush(); tree = reconnect.render()
-  assert.equal(button(tree, 'Собрать данные для темновых токов').props.disabled, true)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, true)
   assert.ok(button(tree, 'Отменить съёмку'))
   assert.equal(reconnect.options().find(option => option.queryKey[0] === 'camera-properties').enabled, false)
   assert.equal(field(tree, 'Название профиля').props.value, recoveredRequest.name)
@@ -204,15 +234,20 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   assert.equal(field(tree, 'Точек экспозиции').props.value, 2)
   assert.equal(field(tree, 'Точек усиления').props.value, 2)
   assert.equal(field(tree, 'Кадров на точку').props.value, 6)
-  assert.equal(field(tree, 'Y').props.value, 16)
-  assert.equal(field(tree, 'Ширина').props.value, 512)
-  assert.equal(field(tree, 'Высота').props.value, 256)
-  assert.equal(select(tree, 'Режим камеры').props.value, recoveredRequest.mode)
+  assert.equal(field(tree, 'Y'), undefined)
+  assert.equal(field(tree, 'Ширина'), undefined)
+  assert.equal(field(tree, 'Высота'), undefined)
+  assert.equal(select(tree, 'Режим камеры'), undefined)
   for (const label of ['8 бит', '16 бит', '1×1 (без биннинга)', '2×2 (4 пикселя → 1)', '1×2', '2×1', 'Объектив закрыт: свет не попадает на сенсор']) {
     assert.equal(checkbox(tree, label).props.checked, true)
   }
   const restoredBody = JSON.parse(reconnect.options().find(option => option.queryKey[0] === 'dark-current-plan').queryKey[1])
   assert.deepEqual(restoredBody.binnings, recoveredRequest.binnings)
+  assert.equal(restoredBody.mode, '2048x1536@120')
+  assert.equal(select(tree, 'Частота кадров').props.value, '2048x1536@120')
+  assert.equal(select(tree, 'Частота кадров').props.disabled, true)
+  assert.equal(restoredBody.roi, null)
+  assert.equal(reconnect.data['dark-current-active'].job.request.mode, recoveredRequest.mode)
   reconnect.data['dark-current-job'] = completed
   reconnect.render(); reconnect.flush(); tree = reconnect.render()
   assert.ok(!text(tree).includes('Профиль сохранён'))
@@ -226,6 +261,23 @@ function harness(ComponentFile, componentName, extraImports = {}) {
   assert.equal(field(tree, 'Название профиля').props.value, 'Следующий сбор')
   assert.equal(field(tree, 'Экспозиция от, мкс').props.value, 1200)
   assert.ok(reconnect.calls.some(([action, key]) => action === 'invalidate' && key[0] === 'camera-properties'))
+  select(tree, 'Частота кадров').props.onChange({ target: { value: '2048x1536@60' } })
+  reconnect.render(); reconnect.flush(); tree = reconnect.render()
+  assert.equal(select(tree, 'Частота кадров').props.value, '2048x1536@60') // Late polls cannot undo the next run's choice.
+  const legacy = harness('frontend/src/pages/DarkCurrentPage.tsx', 'DarkCurrentPage')
+  const legacyJob = { ...recoveredJob, job_id: 'legacy40', request: { ...recoveredRequest, mode: '2048x1536@40' } }
+  legacy.data['dark-current-active'] = { job: legacyJob }
+  legacy.camera.dark_current_active = true
+  legacy.render(); legacy.flush(); legacy.render(); legacy.flush(); tree = legacy.render()
+  assert.equal(select(tree, 'Частота кадров'), undefined)
+  assert.equal(field(tree, 'Частота кадров').props.value, '40 FPS')
+  assert.equal(field(tree, 'Частота кадров').props.disabled, true)
+  assert.equal(legacy.data['dark-current-active'].job.request.mode, '2048x1536@40')
+  assert.equal(JSON.parse(legacy.options().find(option => option.queryKey[0] === 'dark-current-plan').queryKey[1]).mode, '2048x1536@60')
+  legacy.camera.dark_current_active = false
+  legacy.data['dark-current-job'] = { ...legacyJob, status: 'completed', stage: 'completed' }
+  legacy.render(); legacy.flush(); legacy.render(); legacy.flush(); tree = legacy.render()
+  assert.equal(select(tree, 'Частота кадров').props.value, '2048x1536@60')
   // A property cache captured by an older UI during collection must not seed a new form before refresh.
   const refreshed = harness('frontend/src/pages/DarkCurrentPage.tsx', 'DarkCurrentPage')
   refreshed.data['camera-properties'].properties[0].value = 3750
@@ -316,21 +368,24 @@ function harness(ComponentFile, componentName, extraImports = {}) {
     '../hooks/useSpectralRows': { useSpectralRows: () => ({ rows: { start: 1, end: 2 }, valid: true, setRows: () => {} }), validSpectralRows: () => true },
     '../components/PreviewRange': { PreviewRange: () => null },
     '../components/RecordingDiagnostics': { RecordingDiagnostics: () => null },
+    '../components/ZifonScanOverview': { ZifonScanOverview: () => null },
   })
+  capture.data['zifon-status'] = { connected: false }
   tree = capture.render()
   assert.equal(previewEnabled, true)
-  assert.equal(button(tree, 'Start').props.disabled, false)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, false)
   capture.camera.dark_current_active = true
   tree = capture.render()
   assert.equal(previewEnabled, false)
-  assert.equal(button(tree, 'Start').props.disabled, true)
+  assert.equal(button(tree, 'Начать съёмку').props.disabled, true)
   assert.equal(select(tree, 'Глубина цвета').props.disabled, true)
-  const connection = harness('frontend/src/pages/ConnectionPage.tsx', 'ConnectionPage')
+  const connection = harness('frontend/src/pages/ConnectionPage.tsx', 'ConnectionPage', { '../components/ZifonConnection': { ZifonConnection: () => null } })
   assert.equal(button(connection.render(), 'Отключить').props.disabled, false)
   connection.camera.dark_current_active = true
   assert.equal(button(connection.render(), 'Отключить').props.disabled, true)
   const draft = { objectId: 'ref', exposure: 10000, gain: 4, pixelFormat: 'mono8', binningId: '1x1',
     frame: { width: 2048, height: 1536 }, region: { x_start: 0, x_end: 100, y_start: 10, y_end: 100 },
+    searchRegion: { y_start: 10, y_end: 100 }, searchConfirmed: true, usePeaks: true,
     minimum: 400, maximum: 1000, channels: 120, measurements: [], result: null, name: 'Fit', saved: null, error: null, pending: false,
   }
   const calibration = harness('frontend/src/pages/CalibrationPage.tsx', 'CalibrationPage', {

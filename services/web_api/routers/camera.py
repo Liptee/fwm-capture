@@ -46,6 +46,7 @@ class PreviewStartRequest(BaseModel):
     roi: Roi | None = None
     statistics_y_start: int | None = Field(None, ge=0)
     statistics_y_end: int | None = Field(None, ge=1)
+    dark_current_profile: str | None = Field(None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def validate_statistics_rows(self):
@@ -179,6 +180,7 @@ async def preview_start(request: Request, body: PreviewStartRequest | None = Non
             body.gain_db,
             body.statistics_y_start,
             body.statistics_y_end,
+            body.dark_current_profile,
         )
 
     except RuntimeError as exc:

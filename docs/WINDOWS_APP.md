@@ -1,18 +1,34 @@
 # CSBS для Windows x64
 
-Собран `dist/windows-portable-0.3.6/CSBS-0.3.6-Windows-x64-Setup.exe` размером
-294 285 725 байт (294,29 МБ). Он включает Python, приложение, Windows-библиотеки
-и официальный офлайн-установщик WebView2. Переносимый ZIP:
-`dist/windows-portable-0.3.6/CSBS-0.3.6-Windows-x64-portable.zip`, 115 375 654 байт.
-Итоговый состав и проверки записаны в `dist/windows-portable-0.3.6/windows-build-report.json`.
+Версия **0.3.21**. Установщик:
+`dist/windows-portable-0.3.21/CSBS-0.3.21-Windows-x64-Setup.exe`,
+Контрольные суммы находятся в `SHA256SUMS` рядом с установщиком.
+Он включает Python, приложение, Windows-библиотеки и офлайн-установщик WebView2.
+Переносимый ZIP: `dist/windows-portable-0.3.21/CSBS-0.3.21-Windows-x64-portable.zip`,
+Встроены исправление запуска AVI и запись Mono8 в H.264.
 
-Пакет создан на macOS. Подтверждены компиляция NSIS, SHA256, CRC установщика
-и ZIP, совместимость 79 PE-файлов и отсутствие обнаруженных недостающих
-статических DLL-импортов. Прошли 962 теста проекта и сборка React.
+Пакет создан на macOS. Проверены 36 wheels, 79 PE-файлов, статические DLL-импорты,
+контрольные суммы, ZIP и CRC NSIS. Пройдено 203 профильных теста; сборка React проверена.
 Запуск и установка на Windows ещё не проверены; установщик CSBS не подписан.
-Также подготовлен отдельный нативный рецепт сборки на Windows.
-Сборку PyInstaller нужно выполнять на Windows; он не создаёт Windows EXE из
-macOS. Это ограничение описано в [документации PyInstaller](https://pyinstaller.org/en/stable/operating-mode.html).
+`dist/windows-portable-0.3.21/windows-build-report.json` содержит результаты проверки бинарных зависимостей.
+Нативный вариант PyInstaller следует собирать на Windows по рецепту ниже.
+
+В 0.3.18 исправлен ложный обрыв быстрого сканирования с темновым профилем;
+бюджет экспозиции даёт больший запас для покрытия угла. Переходы по трём
+линиям схемы Zyfon всегда идут на H6, независимо от скорости рабочего прохода.
+В 0.3.17 исправлена блокировка темнового сбора по FPS прежней конфигурации.
+60/120 FPS задают запрошенный верхний предел. Допустимая частота читается после
+настройки каждого формата, биннинга, ROI и экспозиции, затем проверяется чтением
+из камеры. Установленная частота сохраняется в профиле; её ограничение
+сопровождается предупреждением. Ошибка записи FPS больше не подавляется.
+В 0.3.15 темновая коррекция применяется к Preview, измерениям ROI и
+автоподбору Exposure/Gain. Подбор ограничен диапазоном профиля, а насыщение
+исходного сенсорного сигнала сохраняется как запрещающий признак.
+В 0.3.14 добавлены выбор темнового профиля и режим съёмки 40 FPS.
+В 0.3.13 исправлено ожидание камеры перед быстрым сканированием.
+В 0.3.12 зеркально изменены ручные направления и схема Zyfon. Автоматические
+проходы сохранены. Включены управление Zyfon, синхронизированный проход, автоподбор камеры и
+обновлённые панели съёмки, темновых токов и калибровки.
 
 Начиная с версии 0.3.4 запись использует непрерывный **IC4 QueueSink**, ограниченный
 пул буферов и отдельный поток IO. **RAW 8/16 бит** выбран в интерфейсе по умолчанию;
@@ -40,6 +56,12 @@ PNG; сборка HSI читает `.raw` непосредственно с ка
 [подробности](DARK_CURRENT.md). Вычитание использует временный буфер
 до 16 МиБ. Реальный сбор профиля на Windows пока не проверен.
 
+В версии 0.3.8 добавлены стандартные калибровки 1×1/2×2, импорт готовых
+device_params JSON, сохранение параметров вкладок в текущем сеансе и
+выбор папки для новых записей и сборок в **Настройках**. Путь сохраняется
+после перезапуска в `%LOCALAPPDATA%\CSBS\output-settings.json`; существующие
+файлы не перемещаются.
+
 ## Сборочная машина
 
 Нужны Windows 10/11 x64, Python 3.10 x64, Node.js с npm и Inno Setup 6.3+ для создания
@@ -50,7 +72,7 @@ HSI-обработку, FFmpeg, IC4 SDK и компоненты pywebview.
 Из корня исходного проекта в PowerShell:
 
 ```powershell
-.\scripts\build_windows.ps1 -PythonExe python -Version 0.3.6
+.\scripts\build_windows.ps1 -PythonExe python -Version 0.3.21
 ```
 
 При необходимости укажите пути явно:
@@ -58,7 +80,7 @@ HSI-обработку, FFmpeg, IC4 SDK и компоненты pywebview.
 ```powershell
 .\scripts\build_windows.ps1 `
   -PythonExe "C:\Python310\python.exe" `
-  -Version 0.3.6 `
+  -Version 0.3.21 `
   -OutputDir "dist\windows" `
   -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
   -WebView2Installer "C:\Installers\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
@@ -77,12 +99,12 @@ WebView2 нужно предварительно установить на це�
 
 `-SkipInstaller` создаёт только папку приложения и ZIP. `-SkipSelfTest`
 явно пропускает встроенную проверку; такую сборку нельзя считать проверенной.
-Имена результатов при версии 0.3.6:
+Имена результатов при версии 0.3.21:
 
 ```text
 dist/windows/CSBS/CSBS.exe
 dist/windows/CSBS-Windows-x64.zip
-dist/windows/CSBS-0.3.6-Windows-x64-Setup.exe
+dist/windows/CSBS-0.3.21-Windows-x64-Setup.exe
 dist/windows/self-test-report.json
 dist/windows/build-manifest.json
 ```
@@ -102,7 +124,7 @@ Manifest фиксирует выполненные проверки и конт�
 .venv/bin/python scripts/build_windows_portable.py \
   --wheel-dir build/windows-portable/wheels \
   --cache-dir build/windows-portable/downloads \
-  --stage dist/windows-portable-0.3.6/CSBS
+  --stage dist/windows-portable-0.3.21/CSBS
 ```
 
 Каталог содержит `runtime`, `site-packages`, `app`, лицензии,
@@ -114,19 +136,19 @@ Launcher и установщик NSIS используют включённый 
 
 ```bash
 .venv/bin/python scripts/windows_icon.py
-cp build/windows/CSBS.ico dist/windows-portable-0.3.6/CSBS/CSBS.ico
-makensis -DStageDir="$(pwd)/dist/windows-portable-0.3.6/CSBS" -DAppVersion=0.3.6 \
+cp build/windows/CSBS.ico dist/windows-portable-0.3.21/CSBS/CSBS.ico
+makensis -DStageDir="$(pwd)/dist/windows-portable-0.3.21/CSBS" -DAppVersion=0.3.21 \
   packaging/windows-portable-launcher.nsi
 .venv/bin/python scripts/build_windows_portable.py \
-  --stage dist/windows-portable-0.3.6/CSBS --finalize
-.venv/bin/python scripts/windows_uninstall_manifest.py dist/windows-portable-0.3.6/CSBS \
-  build/windows-portable/uninstall-files-0.3.6.nsh
-makensis -DStageDir="$(pwd)/dist/windows-portable-0.3.6/CSBS" -DAppVersion=0.3.6 \
-  -DOutputFile="$(pwd)/dist/windows-portable-0.3.6/CSBS-0.3.6-Windows-x64-Setup.exe" \
-  -DUninstallManifest="$(pwd)/build/windows-portable/uninstall-files-0.3.6.nsh" \
+  --stage dist/windows-portable-0.3.21/CSBS --finalize
+.venv/bin/python scripts/windows_uninstall_manifest.py dist/windows-portable-0.3.21/CSBS \
+  build/windows-portable/uninstall-files-0.3.21.nsh
+makensis -DStageDir="$(pwd)/dist/windows-portable-0.3.21/CSBS" -DAppVersion=0.3.21 \
+  -DOutputFile="$(pwd)/dist/windows-portable-0.3.21/CSBS-0.3.21-Windows-x64-Setup.exe" \
+  -DUninstallManifest="$(pwd)/build/windows-portable/uninstall-files-0.3.21.nsh" \
   packaging/windows-portable-installer.nsi
-.venv/bin/python -m zipfile -c dist/windows-portable-0.3.6/CSBS-0.3.6-Windows-x64-portable.zip \
-  dist/windows-portable-0.3.6/CSBS
+.venv/bin/python -m zipfile -c dist/windows-portable-0.3.21/CSBS-0.3.21-Windows-x64-portable.zip \
+  dist/windows-portable-0.3.21/CSBS
 ```
 
 Для включения заранее полученного официального офлайн-установщика WebView2
@@ -135,15 +157,15 @@ makensis -DStageDir="$(pwd)/dist/windows-portable-0.3.6/CSBS" -DAppVersion=0.3.6
 После упаковки ожидаются отдельные результаты:
 
 ```text
-dist/windows-portable-0.3.6/CSBS/CSBS.exe
-dist/windows-portable-0.3.6/CSBS-0.3.6-Windows-x64-portable.zip
-dist/windows-portable-0.3.6/CSBS-0.3.6-Windows-x64-Setup.exe
+dist/windows-portable-0.3.21/CSBS/CSBS.exe
+dist/windows-portable-0.3.21/CSBS-0.3.21-Windows-x64-portable.zip
+dist/windows-portable-0.3.21/CSBS-0.3.21-Windows-x64-Setup.exe
 ```
 
 Проверка PE-зависимостей без запуска Windows:
 
 ```bash
-.venv/bin/python scripts/audit_windows_bundle.py dist/windows-portable-0.3.6/CSBS \
+.venv/bin/python scripts/audit_windows_bundle.py dist/windows-portable-0.3.21/CSBS \
   --report build/windows-portable/pe-audit.json
 ```
 

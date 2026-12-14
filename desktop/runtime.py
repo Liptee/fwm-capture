@@ -48,10 +48,9 @@ def prepare_data_dir(data_dir: Path, resources: Path) -> None:
     for name in ("recordings", "hsi", "exports", "jobs", "calibration", "logs"):
         (data_dir / name).mkdir(parents=True, exist_ok=True)
     # Copy defaults once; application upgrades must preserve calibration edits.
-    source = resources / "data" / "calibration" / "default"
-    target = data_dir / "calibration" / "default"
-    if not target.exists():
-        shutil.copytree(source, target, ignore=shutil.ignore_patterns(".DS_Store"))
+    from services.calibration.defaults import ensure_default_profiles
+
+    ensure_default_profiles(data_dir / "calibration", resources)
     os.environ["HSI_DATA_DIR"] = str(data_dir)
 
 
@@ -118,15 +117,18 @@ class InstanceLock:
 
 class DesktopRequestGuard:
     """Keep browser requests tied to this instance's loopback address."""
-    def __init__(self, app, origin: str):
+    def __init__(self, app, origin: str, frontend_origin: str | None = None):
         self.app = app
         self.origin = origin.encode()
         self.host = origin.removeprefix("http://").encode()
+        self.origins = {self.origin}
+        if frontend_origin is not None:
+            self.origins.add(frontend_origin.encode())
 
     async def __call__(self, scope, receive, send):
         if scope["type"] in {"http", "websocket"}:
             headers = dict(scope.get("headers", []))
-            if headers.get(b"host") != self.host or headers.get(b"origin", self.origin) != self.origin:
+            if headers.get(b"host") != self.host or headers.get(b"origin", self.origin) not in self.origins:
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                 else:
@@ -137,7 +139,7 @@ class DesktopRequestGuard:
 
 
 class LocalServer:
-    def __init__(self):
+    def __init__(self, *, development: bool = False):
         # Import services only after setting the writable data directory.
         import uvicorn
         from services.web_api.app import create_app
@@ -161,7 +163,8 @@ class LocalServer:
         self.socket.listen(128)
         self.url = f"http://127.0.0.1:{self.socket.getsockname()[1]}"
         port_file.write_text(str(self.socket.getsockname()[1]), encoding="utf-8")
-        self.app.add_middleware(DesktopRequestGuard, origin=self.url)
+        self.app.add_middleware(DesktopRequestGuard, origin=self.url,
+                                frontend_origin="http://127.0.0.1:5173" if development else None)
         self.loop = asyncio.new_event_loop()
         self.server = uvicorn.Server(uvicorn.Config(
             self.app, host="127.0.0.1", loop="asyncio", http="h11",
@@ -196,6 +199,9 @@ class LocalServer:
             return
         capture = getattr(self.app.state, "capture_service", None)
         if capture is not None:
+            finish_exposure = getattr(capture, "finish_exposure_scan", None)
+            if finish_exposure is not None:
+                finish_exposure()
             finish_dark = getattr(capture, "finish_dark_current", None)
             if finish_dark is not None:
                 finish_dark()

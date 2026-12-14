@@ -1,4 +1,8 @@
 import type {
+  NetworkStatus,
+  ZifonStatus,
+  ZifonPort,
+  OutputSettings,
   CalibrationDirectionChoice,
   CalibrationModelChoice,
   CalibrationMeasurement,
@@ -7,6 +11,7 @@ import type {
   CalibrationReferenceImportResult,
   CalibrationRegion,
   CalibrationResult,
+  RestoredCalibrationMeasurements,
   BuildJobStatus,
   BuildParams,
   Binning,
@@ -22,6 +27,8 @@ import type {
   RecordingConfig,
   RecordingStatus,
   Roi,
+  ExposureScanRequest,
+  ExposureScanJob,
 } from '../types/api'
 
 const API = '/api/v1'
@@ -45,7 +52,49 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
+async function zifonRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8000)
+  try { return await request<T>(path, { ...init, signal: controller.signal }) }
+  catch (error) {
+    if (controller.signal.aborted) throw new Error('CSBS не ответил вовремя. Проверьте подключение к программе.')
+    throw error
+  } finally { clearTimeout(timer) }
+}
+
+async function networkRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15000)
+  try { return await request<T>(path, { ...init, signal: controller.signal }) }
+  catch (error) {
+    if (controller.signal.aborted) throw new Error('Raspberry не ответила. При переключении Wi-Fi подключитесь к новой сети и откройте CSBS по новому адресу.')
+    throw error
+  } finally { clearTimeout(timer) }
+}
+
 export const api = {
+  getNetworkSettings: () => networkRequest<NetworkStatus>('/settings/network'),
+  configureHotspot: (ssid: string, password: string) => networkRequest<NetworkStatus>('/settings/network/hotspot', { method: 'PUT', body: JSON.stringify({ ssid, password }) }),
+  switchNetwork: (mode: 'hotspot' | 'client', profile_uuid?: string) => networkRequest<NetworkStatus>('/settings/network/switch', { method: 'POST', body: JSON.stringify({ mode, profile_uuid }) }),
+  confirmNetwork: (transaction_id: string) => networkRequest<NetworkStatus>('/settings/network/confirm', { method: 'POST', body: JSON.stringify({ transaction_id }) }),
+  cancelNetwork: (transaction_id: string) => networkRequest<NetworkStatus>('/settings/network/cancel', { method: 'POST', body: JSON.stringify({ transaction_id }) }),
+  saveZifonCenter: () => zifonRequest<ZifonStatus>('/zifon/center', { method: 'POST' }),
+  checkZifonPosition: (side: 'left' | 'right' | 'center', angle_deg: number, speed: number) => zifonRequest<ZifonStatus>('/zifon/position', { method: 'POST', body: JSON.stringify({ side, angle_deg, speed }) }),
+  getZifonPorts: () => zifonRequest<{ ports: ZifonPort[] }>('/zifon/ports'),
+  getZifonStatus: () => zifonRequest<ZifonStatus>('/zifon/status'),
+  connectZifon: (port: string) => zifonRequest<ZifonStatus>('/zifon/connect', { method: 'POST', body: JSON.stringify({ port }) }),
+  disconnectZifon: () => zifonRequest<ZifonStatus>('/zifon/disconnect', { method: 'POST' }),
+  moveZifon: (direction: 'left' | 'right' | 'up' | 'down', seconds: number) => zifonRequest<ZifonStatus>('/zifon/move', { method: 'POST', body: JSON.stringify({ direction, seconds }) }),
+  setZifonSpeed: (axis: 'H' | 'V', value: number) => zifonRequest<ZifonStatus>('/zifon/speed', { method: 'POST', body: JSON.stringify({ axis, value }) }),
+  setZifonPoint: (point: 'A' | 'B') => zifonRequest<ZifonStatus>(`/zifon/points/${point}`, { method: 'POST', body: JSON.stringify({ action: 'set' }) }),
+  gotoZifonPoint: (point: 'A' | 'B') => zifonRequest<ZifonStatus>(`/zifon/points/${point}`, { method: 'POST', body: JSON.stringify({ action: 'goto' }) }),
+  stopZifon: () => zifonRequest<ZifonStatus>('/zifon/stop', { method: 'POST' }),
+  confirmZifonHeadOff: () => zifonRequest<ZifonStatus>('/zifon/head-off-confirmed', { method: 'POST' }),
+
+  getOutputSettings: () => request<OutputSettings>('/settings/output'),
+  setOutputDirectory: (directory: string) => request<OutputSettings>('/settings/output', {
+    method: 'PUT', body: JSON.stringify({ directory }),
+  }),
   getCameraStatus: () => request<CameraStatus>('/camera/status'),
   connectCamera: (serial?: string) =>
     request<CameraStatus>('/camera/connect', {
@@ -67,6 +116,7 @@ export const api = {
     max_fps?: number
     statistics_y_start?: number
     statistics_y_end?: number
+    dark_current_profile?: string | null
     exposure_us?: number
     gain_db?: number | null
     binning?: Binning
@@ -79,6 +129,11 @@ export const api = {
   stopPreview: () =>
     request<{ preview_active: boolean }>('/camera/preview/stop', { method: 'POST' }),
 
+  suggestRecordingName: () => request<{ output_name: string }>('/recording/next-name'),
+  getExposureScan: () => request<ExposureScanJob | null>('/exposure-scan/status'),
+  startExposureScan: (config: ExposureScanRequest) => request<ExposureScanJob>('/exposure-scan/start', { method: 'POST', body: JSON.stringify(config) }),
+  cancelExposureScan: () => request<ExposureScanJob>('/exposure-scan/cancel', { method: 'POST' }),
+  restoreExposureScan: (id: string) => request<ExposureScanJob>(`/exposure-scan/${id}/restore`, { method: 'POST' }),
   startRecording: (config: RecordingConfig) =>
     request<RecordingStatus>('/recording/start', {
       method: 'POST',
@@ -100,6 +155,9 @@ export const api = {
     method: 'PATCH', body: JSON.stringify({ name }),
   }),
   deleteCalibrationProfile: (id: string) => request<void>(`/calibration/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importCalibrationProfile: (file: File, binning: 1 | 2) => request<CalibrationProfile>(`/calibration/profiles/import?filename=${encodeURIComponent(file.name)}&binning=${binning}`, {
+    method: 'POST', body: file, headers: { 'Content-Type': 'application/json' },
+  }),
   importCalibrationReferences: (file: File) => request<CalibrationReferenceImportResult>(`/calibration/references/import?filename=${encodeURIComponent(file.name)}`, {
     method: 'POST', body: file,
   }),
@@ -111,13 +169,14 @@ export const api = {
       method: 'POST', body: JSON.stringify({ object_id: objectId, region, frame_count: 8, expected_settings: expectedSettings }),
     }),
   removeCalibrationMeasurement: (id: string) => request<void>(`/calibration/measurements/${id}`, { method: 'DELETE' }),
-  solveCalibration: (ids: string[], minimum: number, maximum: number, channels: number, direction: CalibrationDirectionChoice = 'auto', model: CalibrationModelChoice = 'auto', useDerivative = true) =>
+  solveCalibration: (ids: string[], minimum: number, maximum: number, channels: number, direction: CalibrationDirectionChoice = 'auto', model: CalibrationModelChoice = 'auto', useDerivative = true, searchRegion?: Pick<CalibrationRegion, 'y_start' | 'y_end'>, usePeaks = true) =>
     request<CalibrationResult>('/calibration/solve', {
-      method: 'POST', body: JSON.stringify({ measurement_ids: ids, minimum_nm: minimum, maximum_nm: maximum, channels, direction, model, use_derivative: useDerivative }),
+      method: 'POST', body: JSON.stringify({ measurement_ids: ids, minimum_nm: minimum, maximum_nm: maximum, channels, direction, model, use_derivative: useDerivative, search_region: searchRegion, use_peaks: usePeaks }),
     }),
   saveCalibration: (name: string, resultId: string) => request<CalibrationProfile>('/calibration/profiles', {
     method: 'POST', body: JSON.stringify({ name, result_id: resultId }),
   }),
+  restoreCalibrationMeasurements: (profileId: string) => request<RestoredCalibrationMeasurements>(`/calibration/profiles/${encodeURIComponent(profileId)}/measurements`, { method: 'POST' }),
   planDarkCurrent: (body: DarkCurrentRequest) => request<DarkCurrentPlan>('/dark-current/plan', {
     method: 'POST', body: JSON.stringify(body),
   }),

@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from services.calibration.catalog import MAX_REFERENCE_UPLOAD_BYTES
 from services.calibration.profiles import delete_profile, rename_profile
+from services.calibration.device_import import MAX_CALIBRATION_UPLOAD_BYTES, import_device_profile
 
 router = APIRouter()
 
@@ -56,6 +57,17 @@ class MeasurementRequest(BaseModel):
     expected_settings: PreviewExpectation | None = None
 
 
+class SearchRegion(BaseModel):
+    y_start: int = Field(ge=0, strict=True)
+    y_end: int = Field(gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def valid_range(self):
+        if self.y_end - self.y_start < 17:
+            raise ValueError("Диапазон поиска по Y должен содержать не меньше 17 строк")
+        return self
+
+
 class SolveRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     measurement_ids: list[str] = Field(min_length=1, max_length=32)
@@ -65,6 +77,8 @@ class SolveRequest(BaseModel):
     direction: Literal["auto", "increasing", "decreasing"] = "auto"
     model: Literal["auto", "linear"] = "auto"
     use_derivative: bool = Field(True, strict=True)
+    use_peaks: bool = Field(True, strict=True)
+    search_region: SearchRegion | None = None
 
 
 class SaveRequest(BaseModel):
@@ -171,10 +185,15 @@ def remove_measurement(request: Request, measurement_id: str):
 @router.post("/solve")
 async def solve(request: Request, body: SolveRequest):
     try:
+        options = {}
+        if body.search_region is not None:
+            options["search_region"] = body.search_region.model_dump()
+        if not body.use_peaks:
+            options["use_peaks"] = False
         return await asyncio.to_thread(
             request.app.state.calibration_service.solve,
             body.measurement_ids, body.minimum_nm, body.maximum_nm, body.channels, body.direction,
-            model=body.model, use_derivative=body.use_derivative,
+            model=body.model, use_derivative=body.use_derivative, **options,
         )
     except (KeyError, ValueError, RuntimeError) as exc:
         raise _error(exc) from exc
@@ -185,6 +204,32 @@ def save(request: Request, body: SaveRequest):
     try:
         return request.app.state.calibration_service.save(body.name, body.result_id)
     except (KeyError, ValueError, RuntimeError) as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/profiles/{profile_id}/measurements", status_code=201)
+def restore_measurements(request: Request, profile_id: str):
+    try:
+        return request.app.state.calibration_service.restore_profile_measurements(profile_id)
+    except (KeyError, ValueError, OSError) as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/profiles/import", status_code=201)
+async def import_ready_profile(request: Request,
+                               binning: int = Query(..., ge=1, le=2),
+                               filename: str = Query("calibration.json", max_length=255)):
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > MAX_CALIBRATION_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="JSON-файл должен быть не больше 2 МБ.")
+        content.extend(chunk)
+    try:
+        return await asyncio.to_thread(
+            import_device_profile, request.app.state.calibration_service.calibration_dir,
+            bytes(content), filename, binning,
+        )
+    except (ValueError, OSError) as exc:
         raise _error(exc) from exc
 
 

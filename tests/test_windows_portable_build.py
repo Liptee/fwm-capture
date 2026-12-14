@@ -35,7 +35,7 @@ def make_wheel(directory, name="example", version="1.0", tag="py3-none-any", dep
 
 
 def make_sources(root):
-    for relative in ("desktop", "services", "shared", "tis_camera", "frontend/dist", "data/calibration/default"):
+    for relative in ("desktop", "services", "shared", "tis_camera", "frontend/dist", "data/calibration/default", "data/calibration/default_1x1", "data/calibration/default_2x2"):
         directory = root / relative
         directory.mkdir(parents=True)
         (directory / "resource.txt").write_text(relative)

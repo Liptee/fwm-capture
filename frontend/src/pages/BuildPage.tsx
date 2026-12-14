@@ -16,19 +16,21 @@ import { useEffect, useState } from 'react'
 import { Link as RouterLink, useNavigate } from 'react-router-dom'
 import { calibrationDirectionCaption, useCalibrationProfile } from '../hooks/useCalibrationProfile'
 import { useSpectralRows } from '../hooks/useSpectralRows'
+import { useSessionState } from '../hooks/useSessionState'
 import { api } from '../api/client'
 import type { BuildJobStatus } from '../types/api'
 
 export function BuildPage() {
   const navigate = useNavigate()
-  const [sourcePath, setSourcePath] = useState('')
-  const [darkPath, setDarkPath] = useState('')
-  const [darkMode, setDarkMode] = useState<'none' | 'profile' | 'file'>('none')
-  const [darkProfileId, setDarkProfileId] = useState('')
-  const [outputFormat, setOutputFormat] = useState<'tiff' | 'envi'>('tiff')
-  const { profile, setProfile } = useCalibrationProfile('recorded')
+  const [sourcePath, setSourcePath] = useSessionState('build', 'sourcePath', '')
+  const [darkPath, setDarkPath] = useSessionState('build', 'darkPath', '')
+  const [darkMode, setDarkMode] = useSessionState<'none' | 'profile' | 'file'>('build', 'darkMode', 'none')
+  const [darkProfileId, setDarkProfileId] = useSessionState('build', 'darkProfileId', '')
+  const [outputFormat, setOutputFormat] = useSessionState<'tiff' | 'envi'>('build', 'outputFormat', 'tiff')
+  const { profile: storedProfile, setProfile } = useCalibrationProfile('recorded')
+  const profile = storedProfile === 'auto' ? 'recorded' : storedProfile
   const { rows: manualRows, valid: spectralRowsValid } = useSpectralRows()
-  const [job, setJob] = useState<BuildJobStatus | null>(null)
+  const [job, setJob] = useSessionState<BuildJobStatus | null>('build', 'job', null)
   const [error, setError] = useState<string | null>(null)
 
   const { data: files } = useQuery({
@@ -50,7 +52,7 @@ export function BuildPage() {
       setDarkProfileId(''); setDarkMode('none')
       setError('Выбранный профиль тёмного тока удалён. Коррекция отключена; при необходимости выберите другой профиль.')
     }
-  }, [darkProfiles.isSuccess, darkProfiles.data, darkProfileId])
+  }, [darkProfiles.isSuccess, darkProfiles.data, darkProfileId, setDarkProfileId, setDarkMode])
 
   const selectedProfile = calibration?.profiles.find((item) => item.name === profile)
   const selected = selectedProfile?.result
@@ -73,12 +75,12 @@ export function BuildPage() {
 
   useEffect(() => {
     if (jobStatus) setJob(jobStatus)
-  }, [jobStatus])
+  }, [jobStatus, setJob])
 
   useEffect(() => {
     const first = files?.files?.[0]
     if (first && !sourcePath) setSourcePath(first.path)
-  }, [files, sourcePath])
+  }, [files, sourcePath, setSourcePath])
 
   const startBuild = useMutation({
     mutationFn: () =>

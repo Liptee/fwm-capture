@@ -106,13 +106,18 @@ def apply_capture_settings(
     out_offset_x = _set_integer_feature(device, "OffsetX", out_offset_x)
     out_offset_y = _set_integer_feature(device, "OffsetY", out_offset_y)
 
-    try:
-        device.set_float_feature_value("AcquisitionFrameRate", float(mode.fps))
-    except Exception:
-        pass
-
     _set_auto_off(device, "ExposureAuto")
     device.set_float_feature_value("ExposureTime", float(exposure_us))
+    # Apply the new exposure before requesting a faster cadence: the old long
+    # exposure can otherwise reject the FPS change and leave the camera slow.
+    target_fps = float(mode.fps)
+    try:
+        minimum, maximum = map(float, device.get_float_feature_bounds("AcquisitionFrameRate"))
+        if math.isfinite(minimum) and math.isfinite(maximum) and 0 < minimum <= maximum:
+            target_fps = max(minimum, min(maximum, target_fps))
+    except Exception:
+        pass  # Native collection also requires confirmed bounds/readback.
+    device.set_float_feature_value("AcquisitionFrameRate", target_fps)
 
     if gain_db is not None:
         _set_auto_off(device, "GainAuto")
@@ -241,8 +246,8 @@ def run_scan_capture(
     observed_settings = {}
     active_mode = with_camera_lock(lambda: mode or _max_resolution_mode(device))
     recording_format = settings.recording_format
-    if recording_format not in {"raw", "avi"}:
-        raise ValueError("recording_format must be 'raw' or 'avi'")
+    if recording_format not in {"raw", "avi", "mkv"}:
+        raise ValueError("recording_format must be 'raw', 'avi', or 'mkv'")
     bits = 16 if _pixel_format_string(settings.pixel_format) == "Mono16" else 8
     diagnostics = RecordDiagnostics(
         backend="aravis", acquisition="stream", requested_fps=active_mode.fps,
@@ -307,7 +312,7 @@ def run_scan_capture(
                     diagnostics.dropped(reason="aborted_recording")
                     continue
                 started = time.monotonic()
-                if recording_format == "raw":
+                if recording_format in {"raw", "mkv"} or settings.keep_frame_timestamps:
                     writer.write_frame_raw(
                         payload.data, payload.width, payload.height, payload.pitch,
                         frame_number=payload.frame_number, timestamp_ns=payload.timestamp_ns,
@@ -317,7 +322,7 @@ def run_scan_capture(
                     writer.write_frame_raw(payload.data, payload.width, payload.height, payload.pitch)
                 frame_written = True
                 diagnostics.written(time.monotonic() - started)
-                actual_format = "raw" if recording_format == "raw" else "png" if getattr(writer, "_png_dir", None) is not None else "avi"
+                actual_format = "png" if getattr(writer, "_png_dir", None) is not None else recording_format
                 diagnostics.update(actual_format=actual_format, actual_codec="RAW" if recording_format == "raw" else getattr(writer, "_codec_fourcc", None))
                 frame_count += 1
                 if on_frame:
@@ -382,9 +387,18 @@ def run_scan_capture(
             writer = RawStreamWriter(Path(output_path).with_suffix(".raw"), applied_roi.width,
                                      applied_roi.height, bits, fps, settings.exposure_us)
             diagnostics.update(actual_format="raw", actual_codec="RAW")
+        elif recording_format == "mkv":
+            from .mkv import MkvWriter
+
+            writer = MkvWriter(Path(output_path), applied_roi.width, applied_roi.height, bits, fps,
+                               settings.exposure_us, keep_frame_metadata=settings.keep_frame_timestamps)
         else:
             writer = create_scan_video_writer(Path(output_path), applied_roi.width,
-                                              applied_roi.height, fps, settings.pixel_format)
+                                              applied_roi.height, fps, pixel_format=settings.pixel_format)
+            if settings.keep_frame_timestamps:
+                from .avi import TimestampedAviWriter
+
+                writer = TimestampedAviWriter(writer, Path(output_path))
         writer_thread = Thread(target=writer_worker, name="aravis-recording-writer", daemon=False)
         writer_thread.start()
         diagnostics.start_capture()
@@ -468,7 +482,7 @@ def run_scan_capture(
     if failed():
         if writer is not None:
             try:
-                if recording_format == "raw":
+                if recording_format in {"raw", "mkv"}:
                     writer.abort()
                 else:
                     writer.close()
@@ -483,14 +497,14 @@ def run_scan_capture(
     try:
         video_result = writer.close()
     except BaseException as exc:
-        if recording_format == "raw":
+        if recording_format in {"raw", "mkv"}:
             writer.abort()
         diagnostics.update(close_elapsed_s=time.monotonic() - close_started, error=str(exc))
         diagnostics.finished()
         notify()
         raise
     diagnostics.update(close_elapsed_s=time.monotonic() - close_started,
-                       actual_format={"raw": "raw", "video": "avi", "images": "png"}[video_result.source_data_type],
+                       actual_format={"raw": "raw", "video": recording_format, "images": "png"}[video_result.source_data_type],
                        actual_codec=video_result.codec_fourcc, actual_pixel_layout=video_result.pixel_layout)
     diagnostics.finished()
     video_result.diagnostics = diagnostics.snapshot()

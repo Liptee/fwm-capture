@@ -1,6 +1,8 @@
 export const DEFAULT_CAPTURE_MODE = '2048x1536@60'
 
 export const RECORDING_FPS_MODES = [
+  { id: '2048x1536@30', label: '30 fps' },
+  { id: '2048x1536@40', label: '40 fps' },
   { id: '2048x1536@60', label: '60 fps' },
   { id: '2048x1536@120', label: '120 fps' },
 ] as const

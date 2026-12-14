@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from shared.contracts.capture import ICaptureService
@@ -14,6 +16,10 @@ from .manager import CameraManager
 from .preview import PreviewController
 from .recording import RecordingController
 
+log = logging.getLogger(__name__)
+
+EXPOSURE_SCAN_START_WAIT_S = 5.0
+
 
 class CaptureService:
     def __init__(
@@ -21,6 +27,7 @@ class CaptureService:
         recordings_dir: Path,
         calibration_dir: Path,
         dark_current_dir: Path | None = None,
+        zifon=None,
     ) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture")
         self._manager = CameraManager()
@@ -29,6 +36,7 @@ class CaptureService:
             manager=self._manager,
             recordings_dir=recordings_dir,
             calibration_dir=calibration_dir,
+            zifon=zifon,
         )
         from services.dark_current.acquisition import DarkCurrentController
         from services.dark_current.store import DarkCurrentStore
@@ -37,10 +45,48 @@ class CaptureService:
             self._manager, self._preview, self._recording,
             DarkCurrentStore(dark_current_dir or calibration_dir.parent / "dark_current"),
         )
+        from .exposure_scan import ExposureScanController
+        self._exposure_scan = ExposureScanController(
+            self._manager, self._preview, self._recording, self._dark_current, zifon,
+            calibration_dir.parent / "exposure_scans",
+        )
 
+    @contextmanager
     def _camera_operation(self):
         controller = getattr(self, "_dark_current", None)
-        return controller.camera_operation() if controller is not None else nullcontext()
+        metering = getattr(self, "_exposure_scan", None)
+        with ExitStack() as stack:
+            stack.enter_context(metering.camera_operation() if metering is not None else nullcontext())
+            stack.enter_context(controller.camera_operation() if controller is not None else nullcontext())
+            yield
+
+    async def start_exposure_scan(self, request):
+        from .exposure_scan import CameraOperationPendingError
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + EXPOSURE_SCAN_START_WAIT_S
+        while True:
+            try:
+                return await self._run(self._exposure_scan.start, request)
+            except CameraOperationPendingError:
+                if loop.time() >= deadline:
+                    raise RuntimeError("Камера занята другой операцией. Дождитесь её завершения и повторите сканирование.") from None
+                # Preview cleanup can retain its guard until the event loop
+                # resumes, even after the SDK worker has finished. Wait here,
+                # leaving that worker free to drain queued camera operations.
+                await asyncio.sleep(.02)
+
+    def exposure_scan_status(self):
+        return self._exposure_scan.status()
+
+    def cancel_exposure_scan(self):
+        return self._exposure_scan.cancel()
+
+    async def restore_exposure_scan(self, job_id):
+        return await self._run(self._exposure_scan.restore_original, job_id)
+
+    def finish_exposure_scan(self):
+        self._exposure_scan.finish()
 
     @property
     def dark_current_store(self):
@@ -103,8 +149,9 @@ class CaptureService:
         dark = self.active_dark_current()
         return status.model_copy(
             update={
-                "preview_active": self._preview.is_active and dark is None,
+                "preview_active": self._preview.is_active and dark is None and not (getattr(self, "_exposure_scan", None) and self._exposure_scan.active()),
                 "dark_current_active": dark is not None,
+                "exposure_scan_active": getattr(self, "_exposure_scan", None) is not None and self._exposure_scan.active() is not None,
                 "recording_active": active is not None and active.status in {"recording", "processing"},
             }
         )
@@ -131,6 +178,7 @@ class CaptureService:
         gain_db: float | None = None,
         statistics_y_start: int | None = None,
         statistics_y_end: int | None = None,
+        dark_current_profile: str | None = None,
     ) -> None:
         with self._camera_operation():
             if self._recording.is_recording():
@@ -146,6 +194,10 @@ class CaptureService:
                 active_binning.horizontal,
                 active_binning.vertical,
             )
+            self._preview.set_dark_profile(dark_current_profile, self.dark_current_store)
+            started = time.monotonic()
+            log.info("Camera preview configuration requested: mode=%s pixel_format=%s exposure_us=%s gain_db=%s",
+                     mode, pixel_format, exposure_us, gain_db)
             await self._run(
                 lambda: self._preview.start(
                     mode,
@@ -160,6 +212,7 @@ class CaptureService:
                     if statistics_y_start is not None and statistics_y_end is not None else None,
                 )
             )
+            log.info("Camera preview configuration returned in %.1f ms", (time.monotonic()-started)*1000)
 
     async def stop_preview(self) -> None:
         with self._camera_operation():
@@ -185,9 +238,15 @@ class CaptureService:
         with self._camera_operation():
             if not self._manager.is_connected:
                 raise RuntimeError("Camera is not connected")
+            # Reject name collisions before interrupting Preview; the controller
+            # checks again immediately before starting the recording thread.
+            await asyncio.to_thread(self._recording.ensure_output_name_available, config.output_name)
             if self._preview.is_active:
                 await self._run(self._preview.stop)
             return await self._run(self._recording.start, config)
+
+    async def suggest_recording_name(self) -> str:
+        return await asyncio.to_thread(self._recording.suggest_output_name)
 
     async def stop_recording(self, recording_id: str) -> RecordingStatus:
         with self._camera_operation():
@@ -231,6 +290,12 @@ class CaptureService:
                         "source_data_type": "video",
                     }
                 )
+            for path in sorted(recordings_dir.iterdir()):
+                if path.suffix.lower() == ".mkv" and path.is_file() and path.stat().st_size:
+                    meta = path.with_name(f"{path.stem}_build_params.json")
+                    if meta.is_file():
+                        items.append({"name": path.stem, "file_path": str(path),
+                                      "metadata_path": str(meta), "source_data_type": "video"})
             for path in sorted(recordings_dir.glob("*_frames")):
                 if path.is_dir():
                     stem = path.name.removesuffix("_frames")

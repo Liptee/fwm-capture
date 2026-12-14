@@ -7,15 +7,17 @@ import weakref
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import numpy as np
 import pytest
 
 from tis_camera import ic4_backend as backend
+from tis_camera.mkv import iter_mkv_frames
 from tis_camera.modes import CaptureMode
 from tis_camera.roi import SensorRoi
 from tis_camera.scan_settings import ScanCaptureSettings
-from tis_camera.video_writer import VideoCaptureResult
+from tis_camera.video_writer import VideoCaptureResult, _resolve_ffmpeg, create_scan_video_writer
 
 
 class Image:
@@ -194,7 +196,7 @@ class Writer:
                                   "images" if self._png_dir is not None else "video",
                                   len(self.frames), self.width, self.height, self.fps,
                                   bits_per_pixel=self.bits,
-                                  codec_fourcc="RAW" if self.path.suffix == ".raw" else "MJPG")
+                                  codec_fourcc="RAW" if self.path.suffix == ".raw" else "H264")
 
     def abort(self):
         self.aborted = True
@@ -224,9 +226,12 @@ def setup_case(monkeypatch, tmp_path):
             return writer
 
         monkeypatch.setattr(raw_stream, "RawStreamWriter", factory)
-        monkeypatch.setattr(backend, "create_scan_video_writer",
-                            lambda path, width, height, fps, pixel_format:
-                            factory(path, width, height, bits, fps, 15000))
+        video_writer_factory = create_autospec(
+            create_scan_video_writer,
+            side_effect=lambda path, width, height, fps, *, pixel_format:
+            factory(path, width, height, bits, fps, 15000),
+        )
+        monkeypatch.setattr(backend, "create_scan_video_writer", video_writer_factory)
         monkeypatch.setattr(backend, "apply_capture_settings",
                             lambda *args, **kwargs: SensorRoi(0, 0, 4, 2))
         monkeypatch.setattr(backend, "finalize_scan_capture_output",
@@ -322,6 +327,19 @@ def test_avi_also_uses_queue_and_reports_png_fallback(setup_case):
     assert result.source_data_type == "images"
     assert result.diagnostics["actual_format"] == "png"
     assert all(not frame[4] for frame in case.writers[0].frames)
+    assert [image.release_calls for image in case.images] == [1, 1, 1]
+
+
+def test_mkv_uses_queue_and_preserves_mono16(setup_case):
+    if not _resolve_ffmpeg():
+        pytest.skip("FFmpeg unavailable")
+    case = setup_case(bits=16)
+    result, _ = case.run(recording_format="mkv", keep_frame_timestamps=True)
+    restored = list(iter_mkv_frames(result.path, with_timestamps=True))
+    np.testing.assert_array_equal([frame for frame, _ in restored], [image.original for image in case.images])
+    assert all(captured_at > 0 for _, captured_at in restored)
+    assert result.diagnostics["actual_format"] == "mkv"
+    assert result.diagnostics["actual_codec"] == "FFV1"
     assert [image.release_calls for image in case.images] == [1, 1, 1]
 
 
@@ -564,3 +582,18 @@ def test_recording_metadata_uses_applied_manual_parameters(setup_case, monkeypat
     monkeypatch.setattr(backend, "finalize_scan_capture_output", finalize)
     case.run(gain_db=10)
     assert observed["observed_settings"] == {"exposure_us": 14999.8, "gain_db": 10.2}
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_avi_zyfon_passes_native_timestamps_to_sidecar(setup_case, bits):
+    from tis_camera.avi import avi_frame_metadata_path
+    from tis_camera.raw_stream import FRAME_DESCRIPTION
+
+    case = setup_case(bits=bits)
+    result, _ = case.run(recording_format="avi", keep_frame_timestamps=True)
+    records = list(FRAME_DESCRIPTION.iter_unpack(avi_frame_metadata_path(result.path).read_bytes()))
+    assert [record[0] for record in records] == [10, 11, 12]
+    assert [record[1] for record in records] == [1_000_000_000, 1_020_000_000, 1_040_000_000]
+    assert all(record[2] > 0 for record in records)
+    assert [record[2] for record in records] == sorted(record[2] for record in records)
+    assert all(not frame[4] for frame in case.writers[0].frames)

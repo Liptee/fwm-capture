@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import math
 import os
 import tempfile
 import threading
@@ -11,7 +13,7 @@ import uuid
 from pathlib import Path
 
 from .catalog import MAX_REFERENCE_UPLOAD_BYTES, decode_json, load_catalog, parse_catalog, validate_objects
-from .profiles import save_profile
+from .profiles import read_profile, save_profile
 
 
 def geometry_key(sample: dict) -> tuple:
@@ -280,8 +282,104 @@ class CalibrationService:
                 raise KeyError("Измерение не найдено; возможно, программа была перезапущена.")
             del self._measurements[measurement_id]
 
+    def restore_profile_measurements(self, profile_id: str) -> dict:
+        profile = read_profile(self.calibration_dir, profile_id)
+        provenance = profile.get("provenance", {})
+        samples = provenance.get("measurements") if isinstance(provenance, dict) else None
+        if not isinstance(samples, list) or not 1 <= len(samples) <= 32:
+            raise ValueError("В профиле нет сохранённых измерений")
+        options = provenance.get("solver_options", {})
+        result = profile.get("result", {})
+        if not isinstance(options, dict) or not isinstance(result, dict):
+            raise ValueError("Некорректные параметры сохранённого расчёта")
+        wavelengths = result.get("wavelengths_nm")
+        if (not isinstance(wavelengths, list) or not 2 <= len(wavelengths) <= 2048
+                or any(type(value) not in (int, float) or not 0 < value <= 100000 for value in wavelengths)
+                or any(right <= left for left, right in zip(wavelengths, wavelengths[1:]))):
+            raise ValueError("Некорректный диапазон сохранённого расчёта")
+        model = options.get("model", "auto")
+        derivative, peaks = options.get("use_derivative", True), options.get("use_peaks", True)
+        if model not in ("auto", "linear") or type(derivative) is not bool or type(peaks) is not bool:
+            raise ValueError("Некорректные настройки сохранённого расчёта")
+        direction = result.get("direction", "auto") if result.get("direction_source") == "manual" else "auto"
+        if direction not in ("auto", "increasing", "decreasing"):
+            raise ValueError("Некорректное направление сохранённого расчёта")
+        restored = []
+        with self._references_lock:
+            catalog = self.references()
+            references = {item["id"]: item for item in catalog["objects"]}
+            for sample in samples:
+                if (not isinstance(sample, dict) or not isinstance(sample.get("object_id"), str)
+                        or sample["object_id"] not in references):
+                    raise ValueError("Эталон сохранённых измерений больше не доступен")
+                reference = references[sample["object_id"]]
+                if (sample.get("object_reference_revision") != reference["revision"]
+                        if sample.get("object_reference_revision") is not None
+                        else sample.get("reference_revision") != catalog["revision"]):
+                    raise ValueError("Спектры эталонов изменились. Повторите измерения.")
+                width, height = sample.get("frame_width"), sample.get("frame_height")
+                if any(type(value) is not int or not 1 <= value <= 8192 for value in (width, height)):
+                    raise ValueError("Некорректный размер сохранённого кадра")
+                intensity = sample.get("intensity")
+                if (not isinstance(intensity, list) or len(intensity) != height
+                        or any(type(value) not in (int, float) or not math.isfinite(value) for value in intensity)):
+                    raise ValueError("Сохранённый спектр должен содержать все строки кадра")
+                if (type(sample.get("frame_count")) is not int or not 1 <= sample["frame_count"] <= 64
+                        or sample.get("bit_depth") not in (8, 16)
+                        or type(sample.get("saturated_fraction")) not in (int, float)
+                        or not 0 <= sample["saturated_fraction"] <= 1):
+                    raise ValueError("Некорректные параметры сохранённого измерения")
+                region, settings = sample.get("region"), sample.get("settings")
+                if (not isinstance(region, dict) or any(type(region.get(key)) is not int
+                        for key in ("x_start", "x_end", "y_start", "y_end"))
+                        or not 0 <= region["x_start"] < region["x_end"] <= width
+                        or not 0 <= region["y_start"] < region["y_end"] <= height
+                        or region["y_end"] - region["y_start"] < 17):
+                    raise ValueError("Сохранённая область должна содержать не меньше 17 строк внутри кадра")
+                if (not isinstance(settings, dict) or not isinstance(settings.get("binning"), dict)
+                        or any(type(settings["binning"].get(axis)) is not int or settings["binning"][axis] not in (1, 2)
+                               for axis in ("horizontal", "vertical"))
+                        or settings.get("pixel_format") not in ("mono8", "mono16")
+                        or not isinstance(settings.get("mode"), str)
+                        or any(type(settings[key]) not in (int, float) or not math.isfinite(settings[key])
+                               for key in ("exposure_us", "gain_db") if settings.get(key) is not None)):
+                    raise ValueError("Некорректные настройки сохранённой камеры")
+                measurement = copy.deepcopy(sample)
+                measurement.update(measurement_id=f"measure_{uuid.uuid4().hex[:16]}", label=reference["label"])
+                restored.append(measurement)
+            first = restored[0]
+            bounds = {key: first["region"][key] for key in ("y_start", "y_end")}
+            if any(geometry_key(item) != geometry_key(first) or
+                   any(item["region"][key] != bounds[key] for key in bounds) for item in restored):
+                raise ValueError("В профиле разные области Y или геометрия. Повторите измерения в одном диапазоне.")
+            with self._lock:
+                if len(self._measurements) + len(restored) > 32:
+                    raise ValueError("Достигнут предел 32 измерений. Удалите ненужные измерения.")
+                self._measurements.update({item["measurement_id"]: item for item in restored})
+        return {"measurements": copy.deepcopy(restored), "search_region": bounds,
+                "minimum_nm": wavelengths[0], "maximum_nm": wavelengths[-1], "channels": len(wavelengths),
+                "direction": direction,
+                "model": model, "use_derivative": derivative, "use_peaks": peaks}
+
+    def _record_failed_solve(self, payload: dict) -> None:
+        try:
+            self._reference_directory()
+            directory = self.calibration_dir / "diagnostics"
+            expected = self.calibration_dir.parent.resolve() / self.calibration_dir.name / "diagnostics"
+            if directory.is_symlink() or directory.resolve() != expected:
+                raise ValueError("Каталог диагностики не должен быть символической ссылкой")
+            # Service callers may supply NumPy signals; archive native numbers,
+            # without changing the solver's independent in-memory snapshot.
+            serialized = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                                                default=lambda value: value.tolist()))
+            directory.mkdir(parents=True, exist_ok=True)
+            self._replace_json(directory / f"failed-{uuid.uuid4().hex}.json", serialized)
+        except (OSError, ValueError, TypeError, AttributeError):
+            logging.exception("Cannot save failed calibration measurements for diagnostics")
+
     def solve(self, measurement_ids: list[str], minimum_nm: float, maximum_nm: float, channels: int,
-              direction: str = "auto", *, model: str = "auto", use_derivative: bool = True) -> dict:
+              direction: str = "auto", *, model: str = "auto", use_derivative: bool = True,
+              search_region: dict | None = None, use_peaks: bool = True) -> dict:
         from .solver import solve_calibration
 
         measurement_ids = list(measurement_ids)
@@ -301,8 +399,21 @@ class CalibrationService:
             raise ValueError("Эталоны в calib.json изменились. Снимите объекты повторно.")
         if any(geometry_key(item) != geometry_key(measurements[0]) for item in measurements[1:]):
             raise ValueError("Измерения сделаны с разной геометрией кадра или разными камерами. Повторите их с одним биннингом и ROI.")
-        result = solve_calibration(measurements, catalog["objects"], minimum_nm, maximum_nm, channels, direction,
-                                   model=model, use_derivative=use_derivative)
+        options = {"model": model, "use_derivative": use_derivative}
+        if search_region is not None:
+            options["search_region"] = copy.deepcopy(search_region)
+        if use_peaks is not True:
+            options["use_peaks"] = use_peaks
+        try:
+            result = solve_calibration(measurements, catalog["objects"], minimum_nm, maximum_nm, channels, direction,
+                                       **options)
+        except ValueError as exc:
+            self._record_failed_solve({"version": 1, "error": str(exc), "measurements": measurements,
+                "reference_objects": [copy.deepcopy(references[key]) for key in dict.fromkeys(
+                    item["object_id"] for item in measurements)],
+                "solver_options": {"minimum_nm": minimum_nm, "maximum_nm": maximum_nm, "channels": channels,
+                                   "direction": direction, **options, "use_peaks": use_peaks}})
+            raise
         used_references = [copy.deepcopy(references[object_id]) for object_id in dict.fromkeys(
             item["object_id"] for item in measurements)]
         object_revisions = {item["id"]: item["revision"] for item in used_references}
@@ -314,7 +425,7 @@ class CalibrationService:
             provenance={"reference_revision": catalog["revision"], "measurements": measurements,
                         "object_reference_revisions": copy.deepcopy(object_revisions),
                         "reference_objects": used_references,
-                        "solver_options": {"model": model, "use_derivative": use_derivative}},
+                        "solver_options": {**options, "use_peaks": use_peaks}},
         )
         with self._lock:
             if len(self._results) >= 16:

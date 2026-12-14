@@ -17,6 +17,7 @@ class ScanCaptureSettings:
     max_frames: int | None = None
     frame_orientation: str = "h"
     recording_format: str = "avi"
+    keep_frame_timestamps: bool = False
 
 
 def is_mono16_pixel_format(pixel_format: str) -> bool:

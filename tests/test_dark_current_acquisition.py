@@ -129,12 +129,14 @@ class NativePreview(PreviewController):
                     actual_gain = self.round_gain(settings.gain_db if settings.gain_db is not None else 3)
                     actual_roi = SensorRoi(roi.offset_x // bh, roi.offset_y // bv, width, height)
                     with self._manager._lock:
+                        rate_limit = self._manager.properties.find_float("AcquisitionFrameRate")
+                        frame_rate = max(rate_limit.minimum, min(rate_limit.maximum, mode.fps))
                         self._manager.properties.values.update(
                             Width=width, Height=height, OffsetX=actual_roi.offset_x, OffsetY=actual_roi.offset_y,
                             BinningHorizontal=bh, BinningVertical=bv, ExposureTime=actual_exposure, Gain=actual_gain,
-                            PixelFormat=settings.pixel_format.replace("mono", "Mono"), AcquisitionFrameRate=mode.fps)
+                            PixelFormat=settings.pixel_format.replace("mono", "Mono"), AcquisitionFrameRate=frame_rate)
                     confirmed = _RawFrameSettings(mode.as_string(), settings.pixel_format, settings.binning,
-                                                  actual_roi, actual_exposure, actual_gain)
+                                                  actual_roi, actual_exposure, actual_gain, frame_rate=frame_rate)
                     self._applied_raw_settings = (settings, confirmed)
                     applied, counter = epoch, 0
                 counter += 1
@@ -501,3 +503,102 @@ def test_aravis_short_native_polls_do_not_restart_long_exposure_or_encode_jpeg(m
     assert len(setups) == 1
     np.testing.assert_array_equal(preview.get_latest_raw_sample().data, data)
     assert preview.get_latest_frame()[0] is None
+
+
+@pytest.mark.parametrize("fps", [60, 120])
+def test_selected_frame_rate_reaches_camera_and_profile_metadata(controller, monkeypatch, fps):
+    properties = controller._manager.properties
+    original = copy.deepcopy(properties.values)
+    find_float = properties.find_float
+    def supported_rates(name):
+        if name == "AcquisitionFrameRate":
+            return SimpleNamespace(minimum=1., maximum=120., increment_mode=SimpleNamespace(name="CONTINUOUS"))
+        return find_float(name)
+    monkeypatch.setattr(properties, "find_float", supported_rates)
+    observed = []
+    publish = controller._preview._publish_raw_sample
+    def record_rate(*args, **kwargs):
+        observed.append(properties.values["AcquisitionFrameRate"])
+        return publish(*args, **kwargs)
+    monkeypatch.setattr(controller._preview, "_publish_raw_sample", record_rate)
+    mode = f"8x6@{fps}"
+    job = controller.start(request(mode=mode, pixel_formats=["mono8"], binnings=[dict(horizontal=1, vertical=1)]))
+    state = completed(controller, job["job_id"])
+    assert state["status"] == "completed", state
+    assert state["request"]["mode"] == mode
+    assert observed and all(value == fps for value in observed)
+    profile = controller.store.list_profiles()[0]
+    assert profile["mode"] == mode
+    assert all(entry["settings"]["mode"] == mode for entry in profile["entries"])
+    assert properties.values == original
+
+
+def test_planning_does_not_reject_target_fps_using_previous_configuration_limit(controller, monkeypatch):
+    props = controller._manager.properties
+    find_float = props.find_float
+    def current_limits(name):
+        if name == "AcquisitionFrameRate":
+            return SimpleNamespace(minimum=1., maximum=40., increment_mode=SimpleNamespace(name="CONTINUOUS"))
+        return find_float(name)
+    monkeypatch.setattr(props, "find_float", current_limits)
+    before = copy.deepcopy(props.values)
+    plan = controller.plan(request(mode="8x6@60"))
+    assert plan["mode"] == "8x6@60"
+    assert props.values == before and props.writes == []
+    assert not controller._preview.is_active
+
+
+def test_planning_rejects_nonfinite_frame_rate(controller):
+    with pytest.raises(ValueError, match="FPS"):
+        controller.plan(request(mode="8x6@" + "9" * 310))
+
+
+def test_collection_with_configuration_limit_saves_confirmed_rate_and_restores(controller, monkeypatch):
+    props = controller._manager.properties
+    original = copy.deepcopy(props.values)
+    find_float = props.find_float
+    def current_limits(name):
+        if name == "AcquisitionFrameRate":
+            return SimpleNamespace(minimum=1., maximum=40., increment_mode=SimpleNamespace(name="CONTINUOUS"))
+        return find_float(name)
+    monkeypatch.setattr(props, "find_float", current_limits)
+    job = controller.start(request(mode="8x6@60"))
+    state = completed(controller, job["job_id"])
+    assert state["status"] == "completed", state
+    assert any("частоту кадров" in warning for warning in state["warnings"])
+    profile = controller.store.list_profiles()[0]
+    assert all(entry["frame_rate"] == 40 for entry in profile["entries"])
+    assert all(entry["settings"]["mode"] == "8x6@60" for entry in profile["entries"])
+    assert state["current_configuration"]["frame_rate"] == 40
+    assert props.values == original
+
+
+def test_collection_rejects_unconfirmed_frame_rate(controller, monkeypatch):
+    average = controller._preview.average_native_frames
+    def unconfirmed(*args, **kwargs):
+        result = average(*args, **kwargs)
+        result.pop("frame_rate")
+        return result
+    monkeypatch.setattr(controller._preview, "average_native_frames", unconfirmed)
+    job = controller.start(request())
+    state = completed(controller, job["job_id"])
+    assert state["status"] == "failed"
+    assert "частоту кадров" in state["error"]
+    assert controller.store.list_profiles() == []
+
+
+def test_native_stream_rejects_stale_rate_before_starting_acquisition(controller, monkeypatch):
+    from services.capture import preview as preview_module
+    manager, preview = controller._manager, controller._preview
+    props = manager.properties
+    props.values["AcquisitionFrameRate"] = 5.
+    manager._resolve_mode_unlocked = parse_mode
+    # Reproduce an SDK accepting a write but leaving its previous cadence.
+    monkeypatch.setattr(preview_module, "apply_capture_settings", lambda *args, **kwargs: SensorRoi(0, 0, 8, 6))
+    setup_calls = []
+    grabber = SimpleNamespace(stream_stop=lambda: None, stream_setup=lambda *args, **kwargs: setup_calls.append(True))
+    preview.configure(mode="8x6@60", exposure_us=100, gain_db=0, encode_jpeg=False)
+    settings, _ = preview._current_settings()
+    with pytest.raises(RuntimeError, match="частоту кадров"):
+        preview._apply_ic4_stream_settings(SimpleNamespace(), grabber, props, None, settings)
+    assert setup_calls == []

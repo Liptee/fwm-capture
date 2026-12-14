@@ -5,17 +5,19 @@ import sys
 from collections import deque
 from threading import Event, Thread
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import numpy as np
 import pytest
 
 from tis_camera import aravis_capture
 from tis_camera.aravis_capture import run_scan_capture
+from tis_camera.mkv import MkvWriter
 from tis_camera.modes import CaptureMode
 from tis_camera.raw_stream import RawStreamWriter, iter_raw_frames, read_raw_metadata
 from tis_camera.roi import SensorRoi
 from tis_camera.scan_settings import ScanCaptureSettings
-from tis_camera.video_writer import VideoCaptureResult
+from tis_camera.video_writer import VideoCaptureResult, _resolve_ffmpeg
 
 
 class Buffer:
@@ -123,17 +125,94 @@ def fake_aravis(monkeypatch):
 
 
 def _run(tmp_path, monkeypatch, buffers, *, bits=8, fps=8.5, statistics=(2, 0, 0),
-         recording_format="raw", stop=None, on_pop=None, start_check=None, on_stage=None):
+         recording_format="raw", stop=None, on_pop=None, start_check=None, on_stage=None, keep_frame_timestamps=False):
     stop = stop or Event()
     stream = Stream(buffers, stop, statistics=statistics, on_pop=on_pop)
     payload = max((len(item.data) for item in buffers if isinstance(item, Buffer)), default=12)
     camera = Camera(stream, payload, fps=fps, start_check=start_check)
     device = SimpleNamespace(get_float_feature_value=lambda name: 8.25)
-    settings = ScanCaptureSettings(15000, pixel_format=f"mono{bits}", max_frames=2, recording_format=recording_format)
+    settings = ScanCaptureSettings(15000, pixel_format=f"mono{bits}", max_frames=2, recording_format=recording_format, keep_frame_timestamps=keep_frame_timestamps)
     snapshots, counts = [], []
     result, metadata_path = run_scan_capture(camera, device, tmp_path / "capture.avi", settings,
         CaptureMode(3, 2, 9), None, stop, counts.append, on_stage=on_stage, on_diagnostics=snapshots.append)
     return result, metadata_path, camera, stream, snapshots, counts
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_mkv_round_trip_through_hsi_assembly(tmp_path, monkeypatch, fake_aravis, bits):
+    if not _resolve_ffmpeg():
+        pytest.skip("FFmpeg unavailable")
+    from services.hsi.builder import build_cube, load_build_metadata
+    from services.hsi.service import _detect_source_data_type
+
+    dtype = np.uint8 if bits == 8 else np.uint16
+    first = np.array([[0, 1, np.iinfo(dtype).max], [15, 26, 233]], dtype=dtype)
+    if bits == 16:
+        first[1] = [256, 32769, 65534]
+    second = np.flip(first).copy()
+    buffers = [Buffer(b"".join(row.tobytes() + b"\xa5\xa5" for row in frame), 3, 2, number=i + 1)
+               for i, frame in enumerate((first, second))]
+    result, metadata_path, _, _, _, counts = _run(
+        tmp_path, monkeypatch, buffers, bits=bits, fps=30, recording_format="mkv")
+
+    assert counts == [1, 2]
+    assert result.path.suffix == ".mkv"
+    assert result.diagnostics["actual_format"] == "mkv"
+    assert result.diagnostics["actual_codec"] == "FFV1"
+    assert set(tmp_path.iterdir()) == {result.path, metadata_path}
+    metadata = load_build_metadata(metadata_path)
+    assert metadata.capture_settings["bits_per_pixel"] == bits
+    assert metadata.capture_settings["fps"] == 30
+    cube = build_cube(result.path, _detect_source_data_type(result.path), metadata)
+    assert cube.data.dtype == dtype
+    np.testing.assert_array_equal(cube.data, [first.T, second.T])
+
+
+
+def test_h264_avi_round_trip_through_hsi_assembly(tmp_path, monkeypatch, fake_aravis):
+    import cv2
+    import imageio_ffmpeg
+    from services.hsi.builder import build_cube, load_build_metadata
+
+    monkeypatch.setenv("IMAGEIO_FFMPEG_EXE", imageio_ffmpeg.get_ffmpeg_exe())
+    first = np.array([[30, 100, 220], [50, 150, 240]], dtype=np.uint8)
+    second = np.flip(first).copy()
+    result, metadata_path, camera, _, _, counts = _run(
+        tmp_path, monkeypatch, [Buffer(frame.tobytes(), 3, 2) for frame in (first, second)],
+        recording_format="avi")
+    assert camera.stopped
+    assert counts == [1, 2]
+    assert result.diagnostics["actual_codec"] == "H264"
+    assert result.diagnostics["actual_format"] == "avi"
+    metadata = load_build_metadata(metadata_path)
+    assert metadata.capture_settings["codec_fourcc"] == "H264"
+    assert metadata.capture_settings["pixel_layout"] == "gray8_h264"
+    assert set(tmp_path.iterdir()) == {result.path, metadata_path}
+    decoded = []
+    capture = cv2.VideoCapture(str(result.path))
+    try:
+        for original in (first, second):
+            ok, frame = capture.read()
+            assert ok
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            assert gray.shape == original.shape
+            assert np.abs(gray.astype(int) - original.astype(int)).max() <= 12
+            decoded.append(gray.T)
+        assert not capture.read()[0]
+    finally:
+        capture.release()
+    cube = build_cube(result.path, "video", metadata)
+    assert cube.data.dtype == np.uint8
+    np.testing.assert_array_equal(cube.data, decoded)
+
+
+def test_mkv_encoder_failure_cleans_up_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr("tis_camera.mkv._resolve_ffmpeg", lambda: sys.executable)
+    writer = MkvWriter(tmp_path / "capture.mkv", 3, 2, 8, 30, 15000, keep_frame_metadata=True)
+    writer.write_frame_raw(bytes(6), 3, 2, 3)
+    with pytest.raises(RuntimeError, match="FFV1"):
+        writer.close()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("bits", [8, 16])
@@ -377,22 +456,24 @@ def test_avi_path_keeps_writer_contract_and_reports_actual_format(tmp_path, monk
     frames = []
 
     class AviWriter:
-        _codec_fourcc = "MJPG"
+        _codec_fourcc = "H264"
 
         def write_frame_raw(self, data, width, height, pitch):
             frames.append((data, width, height, pitch))
 
         def close(self):
             return VideoCaptureResult(tmp_path / "capture.avi", "video", len(frames), 3, 2, 8.5,
-                                      bits_per_pixel=8, codec_fourcc="MJPG", pixel_layout="mono8")
+                                      bits_per_pixel=8, codec_fourcc="H264", pixel_layout="gray8_h264")
 
-    monkeypatch.setattr(aravis_capture, "create_scan_video_writer", lambda *args: AviWriter())
+    writer_factory = create_autospec(aravis_capture.create_scan_video_writer, return_value=AviWriter())
+    monkeypatch.setattr(aravis_capture, "create_scan_video_writer", writer_factory)
     result, _, _, _, _, _ = _run(tmp_path, monkeypatch,
         [Buffer(b"\x01" * 6, 3, 2), Buffer(b"\x02" * 6, 3, 2)], recording_format="avi")
+    writer_factory.assert_called_once_with(tmp_path / "capture.avi", 3, 2, 8.5, pixel_format="mono8")
     assert frames[0] == (b"\x01" * 6, 3, 2, 3)
     assert frames[1] == (b"\x02" * 6, 3, 2, 3)
     assert result.diagnostics["actual_format"] == "avi"
-    assert result.diagnostics["actual_codec"] == "MJPG"
+    assert result.diagnostics["actual_codec"] == "H264"
     assert not (tmp_path / "capture.raw").exists()
 
 
@@ -412,3 +493,21 @@ def test_session_forwards_diagnostics_callback(monkeypatch):
     assert session.record_scan("capture.raw", ScanCaptureSettings(15000), on_diagnostics=callback) == "result"
     assert called["camera_serial"] == "native-camera"
     assert called["on_diagnostics"] is callback
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_avi_zyfon_preserves_frame_identity_and_skips_png_extraction(tmp_path, monkeypatch, fake_aravis, bits):
+    from tis_camera.avi import avi_frame_metadata_path
+    from tis_camera.raw_stream import FRAME_DESCRIPTION
+
+    result, meta_path, _, _, _, _ = _run(tmp_path, monkeypatch,
+        [Buffer(bytes(6 * (bits // 8)), 3, 2, number=7), Buffer(bytes(6 * (bits // 8)), 3, 2, number=9)],
+        bits=bits, recording_format="avi", keep_frame_timestamps=True)
+    assert result.source_data_type == "video"
+    assert result.bits_per_pixel == bits
+    records = list(FRAME_DESCRIPTION.iter_unpack(avi_frame_metadata_path(result.path).read_bytes()))
+    assert [record[0] for record in records] == [7, 9]
+    assert all(record[1] == 1_000_000_000 and record[2] > 0 for record in records)
+    assert records[0][2] <= records[1][2]
+    assert not (tmp_path / "capture_frames").exists()
+    assert json.loads(meta_path.read_text())["capture_settings"]["zifon_scan"] == {}

@@ -4,6 +4,30 @@ The **Темновые токи** page collects reusable native dark-frame maps.
 lens, let the camera reach a stable operating temperature, enter exposure and
 gain ranges, and review the collection plan before starting.
 
+Saved profiles are always visible in a permanent left panel. Sampling settings
+are in the center with the profile name and exposure/gain ranges directly below;
+launch and progress remain on the right. The normal font and input sizes are
+used. Long profile catalogs scroll within their panel.
+
+New collections use **2048×1536**, with **60 FPS** (default) or **120 FPS**
+selected beside the profile name. 40 FPS is not offered for new collections.
+The choice persists across panel navigation and is sent to planning and acquisition;
+the selected mode stays in the profile's compatibility key. Its FPS is a requested
+ceiling: after setting each format, binning, ROI and exposure, the camera's current
+FPS limits are read again and the supported rate is applied and verified. A limit
+reported for the camera's previous configuration does not reject the whole plan.
+Lower configured rates produce a warning; each entry saves `frame_rate` from camera
+readback separately from the requested mode. This is a configured rate, not a
+measurement of USB delivery cadence. Long exposure can further reduce delivery.
+The sensor ROI/preparation disclosure is removed; new profiles cover the full
+sensor (with the selected binning). A recovered acquisition keeps its original
+immutable mode/ROI until it finishes; unsupported legacy modes are shown read-only
+while running, and the next run defaults to 60 FPS/full frame. Supported 60/120 FPS
+settings are recovered with the job and can be edited again after completion.
+Individual configuration details remain under **Текущее измерение** during
+acquisition. Progress, cancellation, errors and lens-cover confirmation stay
+visible. Expanded details and narrow windows can require vertical scrolling.
+
 Each configuration averages distinct fresh Mono8 or Mono16 frames after
 discarding settling frames. The exposure grid is logarithmic and the gain grid
 is linear. The default grid has 9 exposure points, 5 gain points, both signal
@@ -60,3 +84,36 @@ Aravis / IC4 camera preview transport with JPEG encoding disabled for collection
 Camera configuration, recording and spectral calibration cannot run concurrently
 with dark-current acquisition. Desktop shutdown cancels and joins acquisition
 before releasing the camera.
+
+## Preview in Capture
+
+The Capture page has a “Темновой профиль” selector above Preview. “Не применять”
+keeps the original display. A chosen compatible profile is subtracted in native
+precision before JPEG conversion; negative display values are clipped to zero.
+Preview pixels, ROI intensity statistics and quick-scan Exposure/Gain metering
+use the corrected signal. Fractional native values are retained for min/max and
+the 85% target; display labels use one decimal place and histogram bins use native
+integer codes.
+Native samples, calibration measurements and RAW files remain unchanged. The HSI
+builder still applies its independently selected correction once.
+
+Quick Scan receives the selected profile explicitly. Its search is restricted to
+the matching geometry's measured Exposure/Gain ranges, intersected with camera
+limits, the preferred gain range and the 500000 µs exposure ceiling. Each pass
+looks up a fresh map from actual readback, with interpolation but no extrapolation.
+Missing, corrupt or incompatible maps stop metering and restore camera settings;
+a corrected scan never silently switches to raw metering. Reports record the
+profile, interpolation provenance, corrected extrema and original clipping counts.
+
+Detector saturation is checked independently on the original spectral ROI: any
+sample at or above 99% of full scale (including MSB-aligned Mono16 plateaus)
+prevents a safe recommendation, even if subtraction lowers the displayed value.
+Preview also shows a warning in this case. Dark subtraction cannot recover a
+clipped detector sample. With “Не применять”, metering uses the original signal.
+
+Lookup uses actual Exposure/Gain readback and exact camera, requested mode/FPS,
+bit depth, binning and sensor ROI. Interpolation is limited to the measured grid.
+The map is cached until settings/profile/store revision changes. Missing or
+incompatible profiles produce an explicit warning and raw Preview, not a silent
+profile substitution or a stopped stream. Capture retains 40 FPS for existing
+profiles; new dark-current collections offer only 60/120 FPS.

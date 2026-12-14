@@ -9,7 +9,7 @@ offline installer, supplied before building. GenTL camera drivers stay external.
 [CmdletBinding()]
 param(
     [string]$PythonExe = 'python',
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.6',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.21',
     [string]$OutputDir = '',
     [string]$IsccPath = '',
     [string]$WebView2Installer = '',

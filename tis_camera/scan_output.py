@@ -26,7 +26,7 @@ def finalize_scan_capture_output(
     avi_path = Path(avi_path)
     source_video_path: str | None = None
 
-    if is_mono16_pixel_format(settings.pixel_format):
+    if is_mono16_pixel_format(settings.pixel_format) and settings.recording_format != "mkv" and not settings.keep_frame_timestamps:
         if video_result.source_data_type == "video":
             source_video_path = str(video_result.path)
             video_result = finalize_mono16_capture_result(video_result, avi_path=avi_path)
@@ -36,7 +36,7 @@ def finalize_scan_capture_output(
         source_video_path = str(video_result.path)
 
     diagnostics.update(
-        actual_format={"raw": "raw", "video": "avi", "images": "png"}[video_result.source_data_type],
+        actual_format={"raw": "raw", "video": settings.recording_format, "images": "png"}[video_result.source_data_type],
         actual_codec=video_result.codec_fourcc,
         pixel_layout=video_result.pixel_layout,
         processing_elapsed_s=time.monotonic() - processing_started,
@@ -81,6 +81,9 @@ def finalize_scan_capture_output(
             "hsi_source_data_type": video_result.source_data_type,
             "recording_format": settings.recording_format,
             "diagnostics": diagnostics,
+            # The recording controller replaces this marker with the scan result.
+            # Until motion bounds are available, assembly must reject the pass.
+            **({"zifon_scan": {}} if settings.keep_frame_timestamps else {}),
         },
     )
     return video_result, meta_path

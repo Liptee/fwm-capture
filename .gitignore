@@ -9,6 +9,8 @@ data/dark_current/*
 # User calibration profiles and imported references; keep the source template
 data/calibration/*
 !data/calibration/default/
+!data/calibration/default_1x1/
+!data/calibration/default_2x2/
 data/calibration/default/coefficients/*
 !data/calibration/default/coefficients/.gitkeep
 

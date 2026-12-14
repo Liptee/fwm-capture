@@ -238,3 +238,64 @@ def test_additive_import_during_capture_keeps_unchanged_reference(client, monkey
     response = measure(browser)
     assert response.status_code == 201, response.text
     assert response.json()["object_reference_revision"] == service.reference("Spectralon")[0]["revision"]
+
+
+@pytest.mark.parametrize("use_peaks", [True, False])
+def test_explicit_search_bounds_and_peak_option_reach_service(client, monkeypatch, use_peaks):
+    browser, service = client
+    calls = []
+
+    def solve(*args, **options):
+        calls.append(options)
+        return options
+
+    monkeypatch.setattr(service, "solve", solve)
+    bounds = {"y_start": 120, "y_end": 350}
+    response = browser.post("/api/v1/calibration/solve", json={
+        "measurement_ids": ["sample"], "minimum_nm": 400, "maximum_nm": 1000,
+        "channels": 120, "search_region": bounds, "use_peaks": use_peaks,
+    })
+    assert response.status_code == 200
+    assert calls[0]["search_region"] == bounds
+    assert calls[0].get("use_peaks", True) is use_peaks
+
+
+@pytest.mark.parametrize("invalid_options", [
+    {"search_region": {"y_start": 120, "y_end": 136}},
+    {"search_region": {"y_start": 140, "y_end": 120}},
+    {"search_region": {"y_start": -1, "y_end": 120}},
+    {"search_region": {"y_start": 1.5, "y_end": 120}},
+    {"search_region": {"y_start": True, "y_end": 120}},
+    {"search_region": {"y_start": 1}},
+    {"use_peaks": "true"}, {"use_peaks": 1}, {"use_peaks": None},
+])
+def test_invalid_peak_or_search_options_rejected_before_service(client, monkeypatch, invalid_options):
+    browser, service = client
+    monkeypatch.setattr(service, "solve", lambda *_args, **_kwargs: pytest.fail("Invalid search reached service"))
+    response = browser.post("/api/v1/calibration/solve", json={
+        "measurement_ids": ["sample"], "minimum_nm": 400, "maximum_nm": 1000,
+        "channels": 120, **invalid_options,
+    })
+    assert response.status_code == 422
+
+
+def test_restore_profile_measurements_reaches_service(client, monkeypatch):
+    browser, service = client
+    calls = []
+    monkeypatch.setattr(service, "restore_profile_measurements", lambda profile_id:
+                        calls.append(profile_id) or {"measurements": [{"measurement_id": "restored"}]})
+    response = browser.post("/api/v1/calibration/profiles/saved-profile/measurements")
+    assert response.status_code == 201
+    assert calls == ["saved-profile"]
+    assert response.json()["measurements"][0]["measurement_id"] == "restored"
+
+
+@pytest.mark.parametrize("error,status", [(KeyError("Missing"), 404), (ValueError("No measurements"), 422)])
+def test_restore_profile_reports_actionable_error(client, monkeypatch, error, status):
+    browser, service = client
+    def fail(_profile_id):
+        raise error
+    monkeypatch.setattr(service, "restore_profile_measurements", fail)
+    response = browser.post("/api/v1/calibration/profiles/saved-profile/measurements")
+    assert response.status_code == status
+    assert isinstance(response.json()["detail"], str)

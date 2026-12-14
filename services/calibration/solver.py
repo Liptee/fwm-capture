@@ -1,10 +1,13 @@
-"""Fit a monotonic detector-row/wavelength map from spectra and their slopes."""
+"""Fit a monotonic detector-row/wavelength map from spectra, slopes and peaks."""
 from __future__ import annotations
 
 import copy
 import math
 
 import numpy as np
+
+_MIN_CORRELATION = .55
+_MAX_NORMALIZED_RMSE = .4
 
 
 def _vector(value, name: str) -> np.ndarray:
@@ -70,6 +73,83 @@ def _derivative_mask(mask):
     return interior
 
 
+def _local_maxima(coordinates, values, *, noise=0.0):
+    """Prominent two-sided maxima, including the midpoint of flat peaks."""
+    radius = max(3, len(values) // 4)
+    threshold = max(float(np.ptp(values)) * .08, noise * 6, 1e-12)
+    peaks = []
+    index = 1
+    while index < len(values) - 1:
+        if values[index] <= values[index - 1]:
+            index += 1
+            continue
+        end = index
+        while end + 1 < len(values) and values[end + 1] == values[index]:
+            end += 1
+        if end == len(values) - 1 or values[end] <= values[end + 1]:
+            index = end + 1
+            continue
+        left = values[max(0, index - radius):index]
+        right = values[end + 1:min(len(values), end + radius + 1)]
+        # Stop at a higher summit: a ripple on one broad peak is not an
+        # independent feature just because its distant baseline is low.
+        higher_left = np.flatnonzero(left > values[index])
+        higher_right = np.flatnonzero(right > values[index])
+        if higher_left.size:
+            left = left[higher_left[-1]:]
+        if higher_right.size:
+            right = right[:higher_right[0] + 1]
+        prominence = values[index] - max(left.min(), right.min())
+        if prominence >= threshold:
+            position = float((coordinates[index] + coordinates[end]) / 2)
+            if index == end:
+                # Fit in local coordinates, also supporting uneven reference grids.
+                x = coordinates[index - 1:index + 2] - coordinates[index]
+                quadratic, linear, _ = np.polyfit(x, values[index - 1:index + 2] - values[index], 2)
+                if quadratic < 0:
+                    position += float(np.clip(-linear / (2 * quadratic), x[0] / 2, x[2] / 2))
+            peaks.append((position, float(prominence)))
+        index = end + 1
+    # Bound candidate work and keep the spectral ordering for unique matches.
+    return sorted(sorted(peaks, key=lambda peak: peak[1], reverse=True)[:12])
+
+
+def _match_peaks(expected_rows, measured_rows, radius):
+    """Ordered local correspondence; each detector maximum is used once."""
+    order = np.argsort(expected_rows, axis=1)
+    distances = np.abs(np.take_along_axis(expected_rows, order, axis=1)[..., None] - measured_rows)
+    # Subpixel maxima of sampled or unresolved lines have a half-row uncertainty.
+    pair_loss = (np.maximum(distances - .5, 0) / radius[:, None, None]) ** 2
+    pair_loss = np.where(distances <= radius[:, None, None], pair_loss, np.inf)
+    batches, references, measured = distances.shape
+    cost = np.zeros((batches, references + 1, measured + 1))
+    cost[:, :, 0] = np.arange(references + 1)
+    moves = np.zeros_like(cost, dtype=np.int8)
+    for i in range(1, references + 1):
+        for j in range(1, measured + 1):
+            alternatives = np.stack((cost[:, i - 1, j - 1] + pair_loss[:, i - 1, j - 1],
+                                     cost[:, i - 1, j] + 1, cost[:, i, j - 1]), axis=1)
+            moves[:, i, j] = alternatives.argmin(axis=1)
+            cost[:, i, j] = alternatives.min(axis=1)
+    indices = np.zeros((batches, references), dtype=int)
+    matched = np.zeros_like(indices, dtype=bool)
+    loss = np.ones_like(indices, dtype=float)
+    i, j = np.full(batches, references), np.full(batches, measured)
+    for _ in range(references + measured):
+        active = np.flatnonzero((i > 0) & (j > 0))
+        if not active.size:
+            break
+        move = moves[active, i[active], j[active]]
+        paired = active[move == 0]
+        original = order[paired, i[paired] - 1]
+        indices[paired, original] = j[paired] - 1
+        matched[paired, original] = True
+        loss[paired, original] = pair_loss[paired, i[paired] - 1, j[paired] - 1]
+        i[active[move != 2]] -= 1
+        j[active[move != 1]] -= 1
+    return indices, matched, loss
+
+
 def _feature_count(prepared, reference_grid):
     positions = []
     for item in prepared:
@@ -92,13 +172,14 @@ def _feature_count(prepared, reference_grid):
 
 def solve_calibration(measurements: list[dict], references: list[dict], minimum_nm: float,
                       maximum_nm: float, channels: int, direction: str = "auto", *,
-                      model: str = "auto", use_derivative: bool = True) -> dict:
+                      model: str = "auto", use_derivative: bool = True,
+                      search_region: dict | None = None, use_peaks: bool = True) -> dict:
     """Fit both spectral directions; normalize gain/offset separately per object.
 
     All available reference wavelengths constrain the fit, including features
     outside the requested output range. The selected Y region chooses the
-    diffraction order: optimization may extend its edges but cannot jump to a
-    distant duplicate order. Candidate evaluation is batched NumPy work.
+    diffraction order. Explicit search bounds are hard limits; legacy callers
+    retain their selected-order margin. Candidate evaluation is batched NumPy work.
     """
     minimum_nm = _number(minimum_nm, "Минимальная длина волны")
     maximum_nm = _number(maximum_nm, "Максимальная длина волны")
@@ -112,6 +193,8 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
         raise ValueError("Модель спектральной шкалы: auto или linear")
     if not isinstance(use_derivative, bool):
         raise ValueError("Учитывать первую производную: требуется логическое значение")
+    if not isinstance(use_peaks, bool):
+        raise ValueError("Учитывать локальные максимумы: требуется логическое значение")
     if not isinstance(measurements, list) or not measurements:
         raise ValueError("Нужно хотя бы одно измерение эталона")
     reference_by_id = {item["id"]: item for item in references}
@@ -169,6 +252,18 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
     upper = min(float(height - 1), anchor_end - 1 + margin)
     if upper - lower < 16:
         raise ValueError("Для калибровки требуется спектральная область не меньше 16 строк")
+    if search_region is not None:
+        if not isinstance(search_region, dict):
+            raise ValueError("Укажите диапазон поиска по Y")
+        search_start, search_end = search_region.get("y_start"), search_region.get("y_end")
+        if (any(type(value) is not int for value in (search_start, search_end))
+                or not 0 <= search_start < search_end <= height or search_end - search_start < 17):
+            raise ValueError("Диапазон поиска по Y должен содержать не меньше 17 строк внутри кадра")
+        lower, upper = float(search_start), float(search_end - 1)
+        # All objects describe the same spectral branch; Y is not object position.
+        for item in prepared:
+            if item["region"] != (search_start, search_end):
+                raise ValueError("Диапазон поиска по Y изменился. Повторите измерения в одном диапазоне.")
     domain = slice(int(math.floor(lower)), int(math.ceil(upper)) + 1)
     native_rows = np.arange(domain.start, domain.stop, dtype=np.float64)
     counts = {item["object_id"]: sum(other["object_id"] == item["object_id"] for other in prepared)
@@ -187,6 +282,16 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
         noise = np.median(np.abs(np.diff(selected))) / 0.9539 if selected.size > 1 else 0
         if np.ptp(selected) <= max(1e-8, noise * 8):
             raise ValueError(f"{item['object_id']}: недостаточно выраженного сигнала; повторите измерение")
+        reference_mask = (item["wavelengths"] >= reference_min) & (item["wavelengths"] <= reference_max)
+        peaks = _local_maxima(item["wavelengths"][reference_mask], item["reference"][reference_mask])
+        measured_peaks = _local_maxima(native_rows, selected, noise=noise)
+        item["reference_peaks"] = np.array([peak[0] for peak in peaks])
+        item["peak_prominences"] = np.array([peak[1] for peak in peaks])
+        item["measured_peaks"] = np.array([peak[0] for peak in measured_peaks])
+        if use_peaks and not peaks:
+            warnings.append(f"{item['object_id']}: в эталоне нет выраженных локальных максимумов; использована форма спектра.")
+        elif use_peaks and not measured_peaks:
+            warnings.append(f"{item['object_id']}: в измерении не найдены надёжные локальные максимумы; использована форма спектра.")
 
     from .direction import infer_order_direction
 
@@ -205,6 +310,7 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
         warnings.append("Выбранное направление расходится с геометрией обнаруженных полос. Проверьте направление по известным спектральным линиям.")
 
     derivative_weight = .15 if use_derivative else 0.0
+    peak_weight = 2.0 if use_peaks else 0.0
     for item in prepared:
         item["native_derivative"] = _smooth_derivative(item["measured"][domain])
 
@@ -248,7 +354,9 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
                 covariance = np.einsum("ij,ij->i", target_centered, observed_centered)
                 correlation = np.divide(covariance, np.sqrt(target_energy * observed_energy),
                                         out=np.zeros_like(covariance), where=(target_energy > 1e-12) & (observed_energy > 1e-12))
-                accepted &= correlation > 0
+                # Peak agreement must not rank a candidate that the final
+                # spectrum-quality check would reject for any reference.
+                accepted &= correlation >= _MIN_CORRELATION
                 if item["narrow"]:
                     peak_fraction = (item["peak_wavelength"] - reference_min) / (reference_max - reference_min)
                     peak_rows = starts[:, 0] + _inverse_curve(peak_fraction, a[:, 0], b[:, 0]) * spans[:, 0]
@@ -260,6 +368,7 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
                 squared_rmse = np.divide(target_energy * np.maximum(1 - correlation ** 2, 0),
                                          safe_count * item["reference_scale"] ** 2 * correlation ** 2,
                                          out=np.full_like(correlation, np.inf), where=correlation > 0)
+                accepted &= squared_rmse <= _MAX_NORMALIZED_RMSE ** 2
                 if include_derivative:
                     gain = np.divide(covariance, target_energy, out=np.ones_like(covariance), where=target_energy > 1e-12)
                     target_derivative = _smooth_derivative(target)
@@ -269,6 +378,13 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
                     relative_error = np.divide(derivative_error, energy, out=np.zeros_like(energy),
                                                where=energy > 1e-12 * item["reference_scale"] ** 2)
                     squared_rmse += derivative_weight * relative_error
+                if use_peaks and item["reference_peaks"].size and item["measured_peaks"].size:
+                    fractions = (item["reference_peaks"] - reference_min) / (reference_max - reference_min)
+                    expected_rows = starts + _inverse_curve(fractions[None, :], a, b) * spans
+                    radius = np.maximum(2.0, np.abs(spans[:, 0]) * .08)
+                    _, _, peak_loss = _match_peaks(expected_rows, item["measured_peaks"], radius)
+                    prominence = item["peak_prominences"] / item["peak_prominences"].sum()
+                    squared_rmse += peak_weight * (peak_loss @ prominence)
                 loss += item["weight"] * squared_rmse
             result[first:last] = np.where(accepted, loss, np.inf)
         return result
@@ -412,6 +528,7 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
         1 + a * (1 - 2 * t) + b * (-6 * t ** 2 + 6 * t - 1))
     derivative_quality = 0.0
     derivative_available = False
+    peak_quality, peak_available, matched_peak_count, unmatched_peak_count = 0.0, False, 0, 0
     chart_order = np.argsort(native_wavelengths[fitted])
     chart_wavelengths = native_wavelengths[fitted][chart_order]
     for item in prepared:
@@ -424,13 +541,13 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
         gain = covariance / target_energy
         offset = float(observed.mean() - gain * target.mean())
         correlation = covariance / (np.linalg.norm(centered) * math.sqrt(target_energy))
-        if gain <= 0 or correlation < 0.55:
+        if gain <= 0 or correlation < _MIN_CORRELATION:
             raise ValueError(f"{item['object_id']}: слишком слабое совпадение спектров; проверьте выбранную область")
         scale = item["reference_scale"]
         reference_normalized = (target - item["reference_min"]) / scale
         measured_normalized = ((observed - offset) / gain - item["reference_min"]) / scale
         rmse = float(np.sqrt(np.mean((reference_normalized - measured_normalized) ** 2)))
-        if rmse > 0.4:
+        if rmse > _MAX_NORMALIZED_RMSE:
             raise ValueError(f"{item['object_id']}: ошибка сопоставления слишком велика; повторите измерение")
         if rmse > 0.12:
             warnings.append(f"{item['object_id']}: заметное расхождение формы спектра; проверьте освещение и область объекта.")
@@ -448,13 +565,34 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
                 derivative_available = True
             reference_derivative = (target_gradient[fitted] / wavelength_slope[fitted])[chart_order].tolist()
             measured_derivative = (observed_gradient[fitted] / wavelength_slope[fitted])[chart_order].tolist()
+        peak_matches = []
+        if use_peaks and item["reference_peaks"].size:
+            fractions = (item["reference_peaks"] - reference_min) / (reference_max - reference_min)
+            predicted = row_at_min + _inverse_curve(fractions, a, b) * (row_at_max - row_at_min)
+            radius = np.array([max(2.0, abs(row_at_max - row_at_min) * .08)])
+            indices = np.zeros((1, len(predicted)), dtype=int)
+            matched = np.zeros_like(indices, dtype=bool)
+            if item["measured_peaks"].size:
+                indices, matched, peak_loss = _match_peaks(predicted[None, :], item["measured_peaks"], radius)
+                prominence = item["peak_prominences"] / item["peak_prominences"].sum()
+                peak_quality += item["weight"] * float(peak_loss[0] @ prominence)
+                peak_available = True
+            for index, wavelength in enumerate(item["reference_peaks"]):
+                measured_row = float(item["measured_peaks"][indices[0, index]]) if matched[0, index] else None
+                matched_peak_count += int(matched[0, index])
+                unmatched_peak_count += int(not matched[0, index])
+                peak_matches.append({"wavelength_nm": float(wavelength), "expected_row": float(predicted[index]),
+                                     "measured_row": measured_row,
+                                     "residual_rows": measured_row - float(predicted[index]) if measured_row is not None else None})
+            if not matched.all():
+                warnings.append(f"{item['object_id']}: часть максимумов эталона не найдена рядом с ожидаемыми строками.")
         object_fits.append({"object_id": item["object_id"], "measurement_id": item["measurement_id"],
                             "rmse": rmse, "correlation": float(correlation), "gain": float(gain), "offset": offset,
                             "wavelengths_nm": chart_wavelengths.tolist(), "reference_normalized": reference_normalized.tolist(),
                             "measured_normalized": measured_normalized.tolist(),
                             "reference_derivative": reference_derivative, "measured_derivative": measured_derivative,
-                            "derivative_rmse": derivative_rmse})
-    estimated = (len(counts) == 1 or direction_check is not None
+                            "derivative_rmse": derivative_rmse, "peak_matches": peak_matches})
+    estimated = (len(counts) == 1 or direction_check is not None or unmatched_peak_count > 0
                  or any(item["sample"].get("saturated_fraction", 0) > 0.01 for item in prepared))
     if degree > 1 and feature_count < 3:
         estimated = True
@@ -475,6 +613,9 @@ def solve_calibration(measurements: list[dict], references: list[dict], minimum_
             "method": "affine_normalized" if degree == 1 else "monotonic_polynomial_normalized",
             "model": "linear" if degree == 1 else "nonlinear", "requested_model": model,
             "use_derivative": use_derivative,
+            "use_peaks": use_peaks, "peak_weight": peak_weight,
+            "peak_rmse": math.sqrt(peak_quality) if peak_available else None,
+            "matched_peak_count": matched_peak_count, "search_region": copy.deepcopy(search_region),
             "derivative_rmse": math.sqrt(derivative_quality) if derivative_available else None,
             "fit_objective": chosen_score, "derivative_weight": derivative_weight,
             "model_candidates": model_candidates, "spectral_features": feature_count,

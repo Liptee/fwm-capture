@@ -15,7 +15,7 @@ Unicode true
   !error "Generate and pass -DUninstallManifest=<exact payload uninstall-files.nsh>"
 !endif
 !ifndef AppVersion
-  !define AppVersion "0.3.6"
+  !define AppVersion "0.3.21"
 !endif
 !define WebView2Key "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\CSBS"

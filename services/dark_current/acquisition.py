@@ -202,9 +202,12 @@ class DarkCurrentController:
             formats = features.pixel_formats()
             connected = self._manager.get_status()
         mode = parse_mode(request["mode"]) if request["mode"] else CaptureMode(*sensor, float(limits["AcquisitionFrameRate"]["max"]))
+        if not math.isfinite(mode.fps):
+            raise ValueError("FPS режима должен быть конечным положительным числом")
         if mode.width > sensor[0] or mode.height > sensor[1]:
             raise ValueError("Режим превышает размер подключённой камеры")
-        self._inside(mode.fps, limits["AcquisitionFrameRate"], "FPS")
+        # FPS bounds belong to the current format/ROI/exposure, not to every
+        # configuration in this plan. Apply and verify each target at runtime.
         for minimum, maximum, name in ((request["exposure_min_us"], request["exposure_max_us"], "ExposureTime"),
                                        (request["gain_min_db"], request["gain_max_db"], "Gain")):
             self._inside(minimum, limits[name], name)
@@ -366,6 +369,19 @@ class DarkCurrentController:
                                     encode_jpeg=False)
                 averaged = self._preview.average_native_frames(request["frame_count"], job.cancel_event, settle_frames=3)
                 settings = averaged["settings"]
+                frame_rate = averaged.get("frame_rate")
+                if (isinstance(frame_rate, bool) or not isinstance(frame_rate, (int, float))
+                        or not math.isfinite(frame_rate) or frame_rate <= 0):
+                    raise RuntimeError("Камера не подтвердила установленную частоту кадров")
+                requested_rate = parse_mode(configuration["mode"]).fps
+                if frame_rate < requested_rate * .999:
+                    with self._lock:
+                        warning = ("Для части настроек камера ограничила частоту кадров; "
+                                   "фактически установленная частота сохранена с каждым измерением.")
+                        if warning not in job.warnings:
+                            job.warnings.append(warning)
+                self._update(job, current=dict(
+                    {key: value for key, value in configuration.items() if not key.startswith("_")}, frame_rate=frame_rate))
                 for name, key in (("ExposureTime", "exposure_us"), ("Gain", "gain_db")):
                     value = settings.get(key)
                     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -394,7 +410,8 @@ class DarkCurrentController:
                             job.warnings.append(warning)
                 settings = dict(settings, camera_serial=plan["camera_serial"], video_width=averaged["frame_width"],
                                 video_height=averaged["frame_height"], bits_per_pixel=averaged["bit_depth"],
-                                sensor_roi=expected_roi, parameter_readback=averaged["parameter_readback"])
+                                sensor_roi=expected_roi, parameter_readback=averaged["parameter_readback"],
+                                frame_rate=frame_rate)
                 self._update(job, stage="saving")
                 self.store.add_entry(profile_id, averaged["mean"], settings, averaged["frame_count"])
                 self._update(job, completed=job.completed + 1,

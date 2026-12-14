@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from PIL import Image
 
+from services.dark_current.correction import subtract_dark
+
 from tis_camera.binning import SensorBinning
 from tis_camera.ic4_backend import apply_capture_settings, image_buffer_to_bytes, _snap_timeout_ms
 from tis_camera.modes import fps_from_mode_string
@@ -59,26 +61,38 @@ def _raw_bytes_to_jpeg(
     quality: int,
     statistics: dict | None = None,
     statistics_rows: tuple[int, int] | None = None,
+    dark_mean: np.ndarray | None = None,
 ) -> bytes:
     normalized = pixel_format.strip().lower()
     arr = _native_mono_frame(data, width, height, pitch, pixel_format)
-    if normalized in {"mono16", "16"}:
-        arr8 = (arr >> 8).astype(np.uint8)
-    else:
-        arr8 = arr
-
+    corrected = subtract_dark(arr, dark_mean) if dark_mean is not None else None
+    signal = corrected if corrected is not None else arr
     if statistics is not None:
-        measured = arr
+        measured = signal
+        raw_region = arr
         if statistics_rows is not None:
             y_start, y_end = statistics_rows
-            measured = arr[y_start:y_end] if 0 <= y_start < y_end <= height else arr[:0]
+            measured = signal[y_start:y_end] if 0 <= y_start < y_end <= height else signal[:0]
+            raw_region = arr[y_start:y_end] if 0 <= y_start < y_end <= height else arr[:0]
             statistics.update(roi_y_start=y_start, roi_y_end=y_end)
+        scalar = float if corrected is not None else int
         statistics.update(
-            min=int(measured.min()) if measured.size else None,
-            max=int(measured.max()) if measured.size else None,
+            min=scalar(measured.min()) if measured.size else None,
+            max=scalar(measured.max()) if measured.size else None,
             bit_depth=16 if normalized in {"mono16", "16"} else 8,
             frame_height=height,
         )
+        if corrected is not None:
+            # Subtraction cannot recover a detector sample which already clipped.
+            statistics.update(raw_max=int(raw_region.max()) if raw_region.size else None,
+                              raw_near_clipped_pixels=int(np.count_nonzero(
+                                  raw_region >= np.ceil(.99 * np.iinfo(arr.dtype).max))))
+    if corrected is not None:
+        if arr.dtype.itemsize == 2:
+            corrected /= 256
+        arr8 = corrected.astype(np.uint8)
+    else:
+        arr8 = (arr >> 8).astype(np.uint8) if normalized in {"mono16", "16"} else arr
     buffer = io.BytesIO()
     Image.fromarray(arr8, mode="L").save(buffer, format="JPEG", quality=quality)
     return buffer.getvalue()
@@ -119,6 +133,8 @@ class _RawFrameSettings:
     roi: SensorRoi | None
     exposure_us: float | None
     gain_db: float | None
+    exposure_gain_confirmed: bool = True
+    frame_rate: float | None = None
 
     def as_dict(self) -> dict:
         roi = self.roi
@@ -163,6 +179,52 @@ class PreviewController:
         self._settings_epoch = 0
         self._statistics_rows: tuple[int, int] | None = None
         self._stream_error: str | None = None
+        self._native_observer = None
+        self._dark_store = None
+        self._dark_profile = None
+        self._dark_cache_key = None
+        self._dark_cache = (None, None)
+
+    def set_dark_profile(self, profile_id, store):
+        # Software correction state: changing it must not reconfigure the camera SDK.
+        with self._settings_lock:
+            if profile_id != self._dark_profile or store is not self._dark_store:
+                self._dark_profile, self._dark_store = profile_id, store
+                self._dark_cache_key = None
+                self._dark_cache = (None, None)
+
+    def _display_dark(self, settings, epoch, width, height, pixel_format):
+        with self._settings_lock:
+            profile_id, store = self._dark_profile, self._dark_store
+            applied = self._applied_raw_settings
+            if not profile_id:
+                return None, None
+            if applied is None or applied[0] is not settings or epoch != self._settings_epoch:
+                return None, dict(profile_id=profile_id, applied=False, error="Ожидание подтверждённых настроек камеры")
+            actual = applied[1]
+            key = (profile_id, store.revision if store is not None else None, epoch, actual, width, height, pixel_format)
+            if key == self._dark_cache_key:
+                return self._dark_cache
+        status = dict(profile_id=profile_id, applied=False, error=None)
+        mean = None
+        try:
+            if store is None:
+                raise ValueError("Хранилище темновых профилей недоступно")
+            capture = actual.as_dict()
+            capture.update(camera_serial=self._manager.get_status().serial, frame_width=width,
+                           frame_height=height, pixel_format=pixel_format,
+                           parameter_readback=dict(exposure_us=actual.exposure_gain_confirmed,
+                                                   gain_db=actual.exposure_gain_confirmed))
+            mean, _ = store.lookup(profile_id, capture)
+            status['applied'] = True
+        except (ValueError, OSError, RuntimeError, KeyError) as exc:
+            mean = None
+            status['error'] = str(exc)
+        with self._settings_lock:
+            if profile_id != self._dark_profile or epoch != self._settings_epoch:
+                return None, dict(profile_id=self._dark_profile, applied=False, error="Настройки Preview изменились")
+            self._dark_cache_key, self._dark_cache = key, (mean, status)
+        return mean, status
 
     @property
     def is_active(self) -> bool:
@@ -313,6 +375,29 @@ class PreviewController:
         with self._frame_lock:
             return self._latest_raw_sample
 
+    def set_native_observer(self, observer) -> None:
+        """Meter delivered native frames before display conversion, without history."""
+        with self._frame_lock:
+            self._native_observer = observer
+
+    def wait_native_frame(self, after: int, cancel: threading.Event, timeout: float = 5):
+        deadline = time.monotonic() + timeout
+        with self._raw_condition:
+            while True:
+                if cancel.is_set():
+                    raise InterruptedError("Сканирование отменено")
+                if self._stop.is_set() or not self.is_active:
+                    raise RuntimeError("Поток камеры остановлен")
+                if self._stream_error:
+                    raise RuntimeError(self._stream_error)
+                sample = self._latest_raw_sample
+                if sample is not None and sample.frame_number > after:
+                    return sample
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Камера не выдаёт свежие кадры")
+                self._raw_condition.wait(min(.1, remaining))
+
     def _publish_raw_sample(
         self, data: bytes, width: int, height: int, pitch: int,
         pixel_format: str, settings: _PreviewSettings, epoch: int,
@@ -327,6 +412,7 @@ class PreviewController:
                 mode=settings.mode, pixel_format=pixel_format.strip().lower(),
                 binning=settings.binning, roi=settings.roi,
                 exposure_us=settings.exposure_us, gain_db=settings.gain_db,
+                exposure_gain_confirmed=False,
             )
         with self._raw_condition:
             if epoch != self._settings_epoch:
@@ -338,7 +424,10 @@ class PreviewController:
                 sampled_at=datetime.now(timezone.utc).isoformat(),
                 settings_epoch=epoch, settings=raw_settings,
             )
+            sample, observer = self._latest_raw_sample, self._native_observer
             self._raw_condition.notify_all()
+        if observer is not None:
+            observer(sample)
 
     def snapshot_configuration(self) -> dict:
         with self._settings_lock:
@@ -412,6 +501,11 @@ class PreviewController:
                 raise RuntimeError("Dark-current acquisition requires native Mono8 or Mono16")
             if geometry is None:
                 geometry, confirmed = current_geometry, actual
+                if timeout is None and actual.frame_rate is not None and actual.frame_rate > 0:
+                    # Some format/ROI combinations reduce cadence independently
+                    # of exposure. Budget against the confirmed camera setting.
+                    period = max(period, 1 / actual.frame_rate)
+                    deadline = requested_at + max(5.0, 2 * (frame_count + settle_frames) * period + 2)
             elif geometry != current_geometry or actual != confirmed:
                 raise RuntimeError("Camera geometry or readback changed during dark-current acquisition")
             if index >= settle_frames:
@@ -427,7 +521,7 @@ class PreviewController:
                 "settings": confirmed.as_dict(), "frame_width": geometry[0][1],
                 "frame_height": geometry[0][0], "bit_depth": geometry[1].itemsize * 8,
                 "parameter_readback": {"exposure_us": True, "gain_db": True},
-                "sampled_at": sample.sampled_at}
+                "frame_rate": confirmed.frame_rate, "sampled_at": sample.sampled_at}
 
     @staticmethod
     def _calibration_rectangle(rect: dict, width: int | None = None, height: int | None = None) -> dict:
@@ -587,6 +681,17 @@ class PreviewController:
         finally:
             self._invalidate_raw_sample()
 
+    @staticmethod
+    def _confirmed_frame_rate(actual, requested, minimum, maximum) -> float:
+        actual, minimum, maximum = map(float, (actual, minimum, maximum))
+        if not all(np.isfinite(value) and value > 0 for value in (actual, minimum, maximum)) or minimum > maximum:
+            raise RuntimeError("Камера не подтвердила допустимую частоту кадров")
+        target = max(minimum, min(maximum, float(requested)))
+        # Device FPS registers have finite precision (e.g. milliframes/second).
+        if not np.isclose(actual, target, rtol=.001, atol=.001):
+            raise RuntimeError(f"Камера не применила частоту кадров: ожидалось {target:g}, получено {actual:g}")
+        return actual
+
     def _apply_ic4_stream_settings(
         self,
         ic4,
@@ -620,9 +725,11 @@ class PreviewController:
             gain_db=settings.gain_db,
         )
         actual_exposure, actual_gain = exposure_us, settings.gain_db
+        readback_count = 0
         for name, target in (("ExposureTime", "exposure"), ("Gain", "gain")):
             try:
                 value = float(prop_map.get_value_float(name))
+                readback_count += 1
                 if target == "exposure":
                     actual_exposure = value
                 else:
@@ -635,12 +742,18 @@ class PreviewController:
             actual_binning = SensorBinning(prop_map.get_value_int("BinningHorizontal"), prop_map.get_value_int("BinningVertical"))
             active_roi = SensorRoi(*(int(prop_map.get_value_int(name)) for name in ("OffsetX", "OffsetY", "Width", "Height")))
             actual_format = prop_map.get_value_str("PixelFormat").strip().lower()
+            rate = prop_map.find_float("AcquisitionFrameRate")
+            actual_frame_rate = self._confirmed_frame_rate(
+                prop_map.get_value_float("AcquisitionFrameRate"), capture_mode.fps, rate.minimum, rate.maximum)
         else:
             actual_binning, actual_format = settings.binning, settings.pixel_format.strip().lower()
+            actual_frame_rate = None
         self._applied_raw_settings = (settings, _RawFrameSettings(
             mode=capture_mode.as_string(), pixel_format=actual_format,
             binning=actual_binning, roi=active_roi,
             exposure_us=actual_exposure, gain_db=actual_gain,
+            exposure_gain_confirmed=not settings.encode_jpeg or readback_count == 2,
+            frame_rate=actual_frame_rate,
         ))
         sink = ic4.SnapSink()
         grabber.stream_setup(sink, setup_option=ic4.StreamSetupOption.ACQUISITION_START)
@@ -683,9 +796,11 @@ class PreviewController:
             gain_db=settings.gain_db,
         )
         actual_exposure, actual_gain = exposure_us, settings.gain_db
+        readback_count = 0
         for name, target in (("ExposureTime", "exposure"), ("Gain", "gain")):
             try:
                 value = float(device.get_float_feature_value(name))
+                readback_count += 1
                 if target == "exposure":
                     actual_exposure = value
                 else:
@@ -698,12 +813,18 @@ class PreviewController:
             actual_binning = SensorBinning(device.get_integer_feature_value("BinningHorizontal"), device.get_integer_feature_value("BinningVertical"))
             active_roi = SensorRoi(*(int(device.get_integer_feature_value(name)) for name in ("OffsetX", "OffsetY", "Width", "Height")))
             actual_format = str(camera.get_pixel_format_as_string()).strip().lower()
+            actual_frame_rate = self._confirmed_frame_rate(
+                device.get_float_feature_value("AcquisitionFrameRate"), capture_mode.fps,
+                *device.get_float_feature_bounds("AcquisitionFrameRate"))
         else:
             actual_binning, actual_format = settings.binning, settings.pixel_format.strip().lower()
+            actual_frame_rate = None
         self._applied_raw_settings = (settings, _RawFrameSettings(
             mode=capture_mode.as_string(), pixel_format=actual_format,
             binning=actual_binning, roi=active_roi,
             exposure_us=actual_exposure, gain_db=actual_gain,
+            exposure_gain_confirmed=not settings.encode_jpeg or readback_count == 2,
+            frame_rate=actual_frame_rate,
         ))
 
         payload = int(camera.get_payload())
@@ -770,11 +891,15 @@ class PreviewController:
                         pixel_format = image.image_type.pixel_format.name
                         self._publish_raw_sample(data, width, height, image.pitch, pixel_format, settings, epoch, timestamp)
                         if settings.encode_jpeg:
+                            dark_mean, dark_status = self._display_dark(settings, epoch, width, height, pixel_format)
                             statistics = {}
+                            if dark_status is not None:
+                                statistics['dark_current'] = dark_status
                             jpeg = _raw_bytes_to_jpeg(
                                 data, width, height, image.pitch, pixel_format,
                                 quality=settings.jpeg_quality, statistics=statistics,
                                 statistics_rows=self._current_statistics_rows(),
+                                dark_mean=dark_mean,
                             )
                             with self._frame_lock:
                                 self._latest_frame = jpeg
@@ -886,10 +1011,13 @@ class PreviewController:
                         self._publish_raw_sample(data, width, height, pitch, settings.pixel_format, settings, epoch, timestamp)
                         missed_frames = 0
                         if settings.encode_jpeg:
+                            dark_mean, dark_status = self._display_dark(settings, epoch, width, height, settings.pixel_format)
                             statistics = {}
+                            if dark_status is not None:
+                                statistics['dark_current'] = dark_status
                             jpeg = _raw_bytes_to_jpeg(
                                 data, width, height, pitch,
-                                settings.pixel_format, settings.jpeg_quality, statistics, self._current_statistics_rows(),
+                                settings.pixel_format, settings.jpeg_quality, statistics, self._current_statistics_rows(), dark_mean,
                             )
                             with self._frame_lock:
                                 self._latest_frame = jpeg

@@ -10,3 +10,4 @@ opencv-python-headless>=4.8
 imageio-ffmpeg>=0.5
 tifffile>=2024.2
 toml>=0.10
+pyserial>=3.4,<4

@@ -140,10 +140,15 @@ def _fps_limits_from_spec() -> dict:
 
 
 def _set_frame_rate(prop_map, ic4, fps: float) -> None:
+    target = float(fps)
     try:
-        prop_map.try_set_value(ic4.PropId.ACQUISITION_FRAME_RATE, float(fps))
+        prop = prop_map.find_float("AcquisitionFrameRate")
+        minimum, maximum = float(prop.minimum), float(prop.maximum)
+        if math.isfinite(minimum) and math.isfinite(maximum) and 0 < minimum <= maximum:
+            target = max(minimum, min(maximum, target))
     except Exception:
-        pass
+        pass  # Older SDKs may not expose bounds; native collection verifies readback.
+    prop_map.set_value(ic4.PropId.ACQUISITION_FRAME_RATE, target)
 
 
 def list_connected_devices(ic4) -> list[ConnectedDeviceInfo]:
@@ -406,10 +411,10 @@ def apply_capture_settings(
         height=out_height,
     )
 
-    _set_frame_rate(prop_map, ic4, mode.fps)
-
     prop_map.set_value(ic4.PropId.EXPOSURE_AUTO, "Off")
     prop_map.set_value(ic4.PropId.EXPOSURE_TIME, float(exposure_us))
+    # Shortening a previous long exposure restores the allowed FPS range.
+    _set_frame_rate(prop_map, ic4, mode.fps)
 
     if gain_db is not None:
         try:
@@ -509,8 +514,8 @@ def _run_scan_capture(
     observed_settings = {}
     active_mode = with_camera_lock(lambda: mode or max_resolution_mode(prop_map))
     recording_format = getattr(settings, "recording_format", "avi")
-    if recording_format not in {"raw", "avi"}:
-        raise ValueError("recording_format must be 'raw' or 'avi'")
+    if recording_format not in {"raw", "avi", "mkv"}:
+        raise ValueError("recording_format must be 'raw', 'avi', or 'mkv'")
     bits = 16 if settings.pixel_format.strip().lower() in {"mono16", "16"} else 8
     diagnostics = RecordDiagnostics(
         backend="ic4", acquisition="queue_sink", requested_fps=active_mode.fps,
@@ -669,7 +674,7 @@ def _run_scan_capture(
                 array_type = ctypes.c_ubyte * int(image.buffer_size)
                 view = memoryview(ctypes.cast(image.pointer, ctypes.POINTER(array_type)).contents).cast("B")
                 started = time.monotonic()
-                if recording_format == "raw":
+                if recording_format in {"raw", "mkv"} or settings.keep_frame_timestamps:
                     writer.write_frame_raw(
                         view, image_type.width, image_type.height, image.pitch,
                         frame_number=payload.frame_number, timestamp_ns=payload.timestamp_ns,
@@ -679,8 +684,8 @@ def _run_scan_capture(
                     writer.write_frame_raw(view, image_type.width, image_type.height, image.pitch)
                 frame_written = True
                 diagnostics.written(time.monotonic() - started)
-                diagnostics.update(actual_format="raw" if recording_format == "raw" else
-                                   "png" if getattr(writer, "_png_dir", None) is not None else "avi")
+                diagnostics.update(actual_format="png" if getattr(writer, "_png_dir", None) is not None
+                                   else recording_format)
                 frame_count += 1
                 if on_frame:
                     on_frame(frame_count)
@@ -746,9 +751,18 @@ def _run_scan_capture(
             writer = RawStreamWriter(Path(output_path).with_suffix(".raw"), applied_roi.width,
                                      applied_roi.height, bits, fps, settings.exposure_us)
             diagnostics.update(actual_format="raw")
+        elif recording_format == "mkv":
+            from .mkv import MkvWriter
+
+            writer = MkvWriter(Path(output_path), applied_roi.width, applied_roi.height, bits, fps,
+                               settings.exposure_us, keep_frame_metadata=settings.keep_frame_timestamps)
         else:
             writer = create_scan_video_writer(Path(output_path), applied_roi.width,
-                                              applied_roi.height, fps, settings.pixel_format)
+                                              applied_roi.height, fps, pixel_format=settings.pixel_format)
+            if settings.keep_frame_timestamps:
+                from .avi import TimestampedAviWriter
+
+                writer = TimestampedAviWriter(writer, Path(output_path))
         # max_output_buffers=0 avoids the SDK's implicit drop-oldest policy.
         # The explicitly allocated pool still bounds all retained image memory.
         sink = ic4.QueueSink(Listener(), accepted_pixel_formats=[resolve_pixel_format(ic4, settings.pixel_format)],
@@ -825,7 +839,7 @@ def _run_scan_capture(
     if failed():
         if writer is not None:
             try:
-                if recording_format == "raw":
+                if recording_format in {"raw", "mkv"}:
                     writer.abort()
                 else:
                     writer.close()
@@ -840,7 +854,7 @@ def _run_scan_capture(
     try:
         video_result = writer.close()
     except BaseException as exc:
-        if recording_format == "raw":
+        if recording_format in {"raw", "mkv"}:
             writer.abort()
         diagnostics.update(close_elapsed_s=time.monotonic() - close_started, error=str(exc))
         diagnostics.finished()

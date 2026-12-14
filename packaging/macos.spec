@@ -7,6 +7,8 @@ from PyInstaller.depend.bindepend import get_imports
 root = Path(SPECPATH).parent
 datas = [(str(root / "frontend" / "dist"), "frontend/dist"),
          (str(root / "data" / "calibration" / "default"), "data/calibration/default"),
+         (str(root / "data" / "calibration" / "default_1x1"), "data/calibration/default_1x1"),
+         (str(root / "data" / "calibration" / "default_2x2"), "data/calibration/default_2x2"),
          (str(root / "calib.json"), ".")]
 python_ssl_binaries = [(path, "python_ssl") for name, path in get_imports(_ssl.__file__)
                        if path and Path(path).name.startswith(("libcrypto.", "libssl."))]
@@ -16,7 +18,8 @@ if len(python_ssl_binaries) != 2:
 a = Analysis(
     [str(root / "desktop" / "main.py")], pathex=[str(root)],
     binaries=python_ssl_binaries, datas=datas,
-    hiddenimports=["gi.repository.Aravis", "webview.platforms.cocoa",
+    hiddenimports=["serial.tools.list_ports", "serial.tools.list_ports_osx", "serial.serialposix",
+                   "gi.repository.Aravis", "webview.platforms.cocoa",
                    "uvicorn.logging", "uvicorn.loops.asyncio", "uvicorn.protocols.http.h11_impl",
                    "uvicorn.protocols.websockets.websockets_impl", "uvicorn.lifespan.on"],
     hookspath=[str(root / "packaging" / "hooks")],
@@ -40,7 +43,7 @@ app = BUNDLE(
     coll, name="CSBS.app", icon=str(root / "build" / "macos" / "CSBS.icns"),
     bundle_identifier="com.csbs.desktop",
     info_plist={"CFBundleName": "CSBS", "CFBundleDisplayName": "CSBS",
-                "CFBundleShortVersionString": "0.3.6", "CFBundleVersion": "9",
+                "CFBundleShortVersionString": "0.3.21", "CFBundleVersion": "24",
                 "LSMinimumSystemVersion": "26.0", "NSHighResolutionCapable": True,
                 "NSCameraUsageDescription": "CSBS использует камеру для гиперспектральной съёмки.",
                 "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True}},

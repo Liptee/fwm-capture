@@ -158,6 +158,24 @@ def test_desktop_rejects_foreign_browser_origins(scope_type, host, origin, allow
         assert messages[0].get("status", messages[0].get("code")) in {403, 1008}
 
 
+@pytest.mark.parametrize('development,origin,host,allowed', [
+    (False, b'http://127.0.0.1:5173', b'127.0.0.1:12345', False),
+    (True, b'http://127.0.0.1:5173', b'127.0.0.1:12345', True),
+    (True, b'https://external.example', b'127.0.0.1:12345', False),
+    (True, b'http://127.0.0.1:5173', b'external.example', False),
+])
+def test_dev_frontend_keeps_loopback_host_and_explicit_origin_guard(development, origin, host, allowed):
+    import asyncio
+    from desktop.runtime import DesktopRequestGuard
+    calls, messages = [], []
+    async def app(scope, receive, send): calls.append(scope)
+    async def send(message): messages.append(message)
+    guard = DesktopRequestGuard(app, 'http://127.0.0.1:12345',
+                                frontend_origin='http://127.0.0.1:5173' if development else None)
+    asyncio.run(guard({'type':'http','headers':[(b'host',host),(b'origin',origin)]}, None, send))
+    assert bool(calls) is allowed
+
+
 @pytest.mark.parametrize("building,recording,confirm,closes", [
     (True, False, True, False), (False, True, False, False),
     (False, True, True, True), (False, False, True, True),

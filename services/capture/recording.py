@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import threading
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -37,10 +41,12 @@ class _ActiveRecording:
     processing_started_at: float | None = None
     finished_at: float | None = None
     diagnostics: dict | None = None
+    scan: object | None = None
 
 
 class RecordingController:
-    def __init__(self, manager: CameraManager, recordings_dir: Path, calibration_dir: Path) -> None:
+    def __init__(self, manager: CameraManager, recordings_dir: Path, calibration_dir: Path, *, zifon=None) -> None:
+        self._zifon = zifon
         self._manager = manager
         self._recordings_dir = recordings_dir
         self._calibration_dir = calibration_dir
@@ -53,6 +59,31 @@ class RecordingController:
         with self._lock:
             return self._active is not None and self._active.status in self._BUSY_STATUSES
 
+    def _existing_names(self) -> set[str]:
+        return {path.name.casefold() for path in self._recordings_dir.iterdir()} if self._recordings_dir.is_dir() else set()
+
+    def suggest_output_name(self) -> str:
+        names = self._existing_names()
+        with self._lock:
+            if self._active is not None and self._active.status in self._BUSY_STATUSES:
+                names.add(self._active.output_path.stem.casefold())
+        # Include sidecars and unfinished captures, not only buildable recordings.
+        numbers = [int(match.group(1)) for name in names
+                   if (match := re.match(r"scan_([0-9]+)(?:$|[._])", name))]
+        return f"scan_{max(numbers, default=0) + 1:03d}"
+
+    def ensure_output_name_available(self, stem: str | None) -> None:
+        if not stem:
+            return
+        if (stem in {".", ".."} or any(char in stem for char in '/\\')
+                or any(ord(char) < 32 for char in stem)):
+            raise ValueError("Имя записи не должно содержать путь или управляющие символы")
+        existing = self._existing_names()
+        if any(f"{stem}{ending}".casefold() in existing for ending in (
+                "", ".raw", ".raw.json", ".raw.frames", ".avi", ".avi.frames", ".mp4", ".mkv", ".mkv.frames",
+                "_frames", "_build_params.json", "_zifon.jsonl")):
+            raise ValueError("Запись с таким именем уже существует. Укажите другое имя.")
+
     def start(self, config: RecordingConfig) -> RecordingStatus:
         with self._lock:
             if self._active is not None and self._active.status in self._BUSY_STATUSES:
@@ -61,8 +92,16 @@ class RecordingController:
             if not self._manager.is_connected:
                 raise RuntimeError("Camera is not connected")
 
+            self.ensure_output_name_available(config.output_name)
+
             from services.calibration.geometry import profile_path, read_profile
 
+            if config.calibration_profile == "auto":
+                from services.calibration.device_import import default_profile_id
+
+                config = config.model_copy(update={"calibration_profile": default_profile_id(
+                    config.binning.horizontal, config.binning.vertical,
+                )})
             selected_dir = self._calibration_dir / "default"
             if config.calibration_profile != "default" or selected_dir.exists():
                 selected_dir = profile_path(self._calibration_dir, config.calibration_profile)
@@ -76,22 +115,21 @@ class RecordingController:
 
             recording_id = f"rec_{uuid.uuid4().hex[:12]}"
             stem = config.output_name or recording_id
-            if (stem in {".", ".."} or any(char in stem for char in '/\\')
-                    or any(ord(char) < 32 for char in stem)):
-                raise ValueError("Имя записи не должно содержать путь или управляющие символы")
-            suffix = ".raw" if config.recording_format == "raw" else ".avi"
-            output_path = self._recordings_dir / f"{stem}{suffix}"
+            output_path = self._recordings_dir / f"{stem}.{config.recording_format}"
             self._recordings_dir.mkdir(parents=True, exist_ok=True)
-            if config.recording_format == "raw" and any(path.exists() or path.is_symlink() for path in (
-                    output_path, output_path.with_suffix('.raw.json'), output_path.with_suffix('.raw.frames'),
-                    output_path.with_name(f'{stem}_build_params.json'))):
-                raise ValueError("Запись с таким именем уже существует. Укажите другое имя.")
+            self.ensure_output_name_available(stem)
 
             active = _ActiveRecording(
                 recording_id=recording_id,
                 config=config,
                 output_path=output_path,
             )
+            if config.zifon_scan:
+                if self._zifon is None:
+                    raise RuntimeError("Сервис Zyfon недоступен.")
+                from .zifon_scan import ZifonScan
+                active.scan = ZifonScan(self._zifon, recording_id, config.zifon_scan, output_path, active.stop_event,
+                                        frame_timeout_s=max(2, config.exposure_us/1e6*3))
             active.thread = threading.Thread(
                 target=self._run_recording,
                 args=(active,),
@@ -99,14 +137,23 @@ class RecordingController:
                 daemon=True,
             )
             self._active = active
-            active.thread.start()
+            try:
+                active.thread.start()
+            except BaseException:
+                if active.scan:
+                    self._zifon.release_scan(recording_id)
+                self._active = None
+                raise
 
             return self._to_status(active)
 
     def stop(self, recording_id: str) -> RecordingStatus:
         with self._lock:
             active = self._require_active(recording_id)
-            active.stop_event.set()
+            if active.scan:
+                active.scan.cancel()
+            else:
+                active.stop_event.set()
         if active.thread:
             active.thread.join(timeout=120)
         with self._lock:
@@ -130,7 +177,10 @@ class RecordingController:
             active = self._active
             if active is None:
                 return
-            active.stop_event.set()
+            if active.scan:
+                active.scan.cancel()
+            else:
+                active.stop_event.set()
             thread = active.thread
         if thread is not None:
             thread.join()
@@ -165,11 +215,14 @@ class RecordingController:
             max_duration_s=config.max_duration_s,
             frame_orientation=config.frame_orientation,
             recording_format=config.recording_format,
+            keep_frame_timestamps=config.recording_format in {"avi", "mkv"} and config.zifon_scan is not None,
         )
 
         def on_frame(count: int) -> None:
             with self._lock:
                 active.frame_count = count
+            if active.scan and count > 0:
+                active.scan.frame_received()
 
         def on_stage(stage: str) -> None:
             with self._lock:
@@ -189,6 +242,11 @@ class RecordingController:
                 session = self._manager._session
                 mode = self._manager._resolve_mode_unlocked(config.mode)
 
+            if active.scan:
+                active.scan.start()
+                while not active.scan.camera_allowed.wait(.02):
+                    if active.stop_event.is_set():
+                        return
             video_result, meta_path = session.record_scan(
                 output_path=active.output_path,
                 settings=settings,
@@ -209,21 +267,42 @@ class RecordingController:
                 active.diagnostics = video_result.diagnostics or active.diagnostics
         except Exception as exc:
             with self._lock:
-                active.status = "failed"
+                active.status = "processing"
                 active.error = str(exc)
         finally:
+            if active.scan:
+                try:
+                    scan = active.scan.finish()
+                    if scan["result"] == "failed":
+                        active.status = "processing"
+                        active.error = active.error or scan["error"]
+                    if active.metadata_path:
+                        path = Path(active.metadata_path)
+                        metadata = json.loads(path.read_text(encoding="utf-8"))
+                        capture = metadata.setdefault("capture_settings", {})
+                        capture["zifon_scan"] = scan
+                        if scan["motion_start_ns"] and scan["motion_end_ns"]:
+                            capture["motion_interval_ns"] = dict(start=scan["motion_start_ns"], end=scan["motion_end_ns"])
+                        descriptor, temporary = tempfile.mkstemp(prefix=".zifon-", dir=path.parent)
+                        try:
+                            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                                json.dump(metadata, stream, ensure_ascii=False, indent=2)
+                            os.replace(temporary, path)
+                        finally:
+                            Path(temporary).unlink(missing_ok=True)
+                except Exception as exc:
+                    active.status, active.error = "processing", active.error or str(exc)
             try:
                 with self._manager._lock:
                     self._manager._recover_session_unlocked()
             except Exception as exc:
                 with self._lock:
                     active.error = active.error or f"Не удалось восстановить камеру: {exc}"
-                    active.status = "failed"
+                    active.status = "processing"
             finally:
                 with self._lock:
                     active.finished_at = time.monotonic()
-                    if active.status != "failed":
-                        active.status = "completed"
+                    active.status = "failed" if active.error else "completed"
 
     def _to_status(self, active: _ActiveRecording) -> RecordingStatus:
         current = active.finished_at if active.finished_at is not None else time.monotonic()
@@ -245,4 +324,5 @@ class RecordingController:
             capture_elapsed_s=capture,
             processing_elapsed_s=processing,
             diagnostics=active.diagnostics,
+            zifon_scan=active.scan.snapshot() if active.scan else None,
         )
